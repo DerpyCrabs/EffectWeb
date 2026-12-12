@@ -191,7 +191,7 @@ export function createRouterController<Router extends AnyRouter>(
           <NotFoundView
             {...props}
             scope={scope}
-            data={level.notFound.data}
+            data={level.notFound.data as unknown}
             routeId={level.notFound.routeId as never}
             isNotFound
           />
@@ -321,7 +321,7 @@ function routeBoundary(scope: RouteScope): View<MountProps, never> {
         return (
           <NotFoundView
             {...model}
-            data={notFound.data}
+            data={notFound.data as unknown}
             routeId={notFound.routeId as never}
             isNotFound
           />

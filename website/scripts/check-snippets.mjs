@@ -36,11 +36,7 @@ await writeFile(
 );
 execFileSync(
   process.execPath,
-  [
-    path.join(root, '../node_modules/typescript/bin/tsc'),
-    '-p',
-    path.join(temporary, 'tsconfig.json'),
-  ],
+  [path.join(root, '../node_modules/tsrs/bin/tsrs'), '-p', path.join(temporary, 'tsconfig.json')],
   { stdio: 'inherit' },
 );
 console.log(

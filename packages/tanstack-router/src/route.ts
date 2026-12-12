@@ -55,7 +55,12 @@ declare module '@tanstack/router-core' {
   interface RootRouteOptionsExtensions {
     shellComponent?: RouteShellComponent | undefined;
   }
+  // Router Core 1.172 removed the proximity options. EffectWeb still implements them.
+  interface LinkOptionsProps {
+    preloadIntentProximity?: number;
+  }
   interface RouterOptionsExtensions {
+    defaultPreloadIntentProximity?: number;
     defaultComponent?: RouteComponent | undefined;
     defaultErrorComponent?: ErrorRouteComponent | undefined;
     defaultPendingComponent?: RouteComponent | undefined;

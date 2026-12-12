@@ -7,7 +7,7 @@ You need Node.js 22.14 or later, TypeScript 5.4 or later, and Effect 4.
 ```bash
 mkdir my-app && cd my-app
 npm init -y
-npm install effectweb effect@4.0.0
+npm install effectweb effect@4.2.1
 npm install --save-dev @effectweb/compiler vite typescript
 ```
 

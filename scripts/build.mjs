@@ -107,7 +107,7 @@ try {
         compilerOptions: { outDir: `${staging}/${name}/dist`, paths: ownPaths },
       }),
     );
-    await run(['node_modules/typescript/bin/tsc', '-p', config]);
+    await run(['node_modules/tsrs/bin/tsrs', '-p', config]);
   }
   const { writePackageDocs } = await import('../website/lib/package-docs.mjs');
   await writePackageDocs(resolve('website'), `${staging}/runtime/docs`, staging);

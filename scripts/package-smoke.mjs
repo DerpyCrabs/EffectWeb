@@ -47,12 +47,12 @@ writeFileSync(
         ]),
       ),
       devDependencies: {
-        effect: '4.1.0',
-        vite: '8.3.5',
+        effect: '4.2.1',
+        vite: '8.4.2',
         typescript: '7.0.2',
-        oxlint: '1.90.0',
-        'oxlint-tsgolint': '7.0.2005',
-        '@effect/tsgo': '0.63.0',
+        oxlint: '1.97.0',
+        tsrs: '7.1.0-rc.1',
+        '@effect/tsgo': '0.77.1',
       },
     },
     null,
@@ -117,7 +117,7 @@ for (const name of packages.map(({ metadata }) => metadata.name)) {
     assert.equal(manifest.bin, undefined, 'The compiler must not ship a project-check CLI');
     for (const name of ['./project', './tsconfig.json', './oxlint.json'])
       assert.equal(manifest.exports[name], undefined, 'Project configuration belongs to consumers');
-    for (const name of ['typescript', 'oxlint', 'oxlint-tsgolint', '@effect/tsgo'])
+    for (const name of ['typescript', 'oxlint', 'tsrs', 'oxlint-tsgolint', '@effect/tsgo'])
       assert.equal(
         manifest.dependencies?.[name],
         undefined,
@@ -493,7 +493,13 @@ unlinkSync(lintProbe);
 // These are the consumer's own tools and configuration, independent of the compiler package.
 run(
   process.execPath,
-  ['node_modules/@effect/tsgo/dist/effect-tsgo.cjs', 'patch', '--no-typescript', '--oxlint'],
+  [
+    'node_modules/@effect/tsgo/dist/effect-tsgo.cjs',
+    'patch',
+    '--no-typescript',
+    '--oxlint',
+    '--tsrs',
+  ],
   temp,
 );
 writeFileSync(
@@ -518,6 +524,33 @@ writeFileSync(
     },
   }),
 );
+// A clean lint result alone cannot tell us whether the Effect checker ran.
+writeFileSync(
+  lintProbe,
+  `import { Effect } from 'effect';
+export function ignored() { Effect.succeed(42); }
+`,
+);
+const effectLint = spawnSync(
+  process.execPath,
+  [
+    'node_modules/oxlint/bin/oxlint',
+    '--no-ignore',
+    '--type-aware',
+    '--format',
+    'json',
+    'lint-probe.tsx',
+  ],
+  { cwd: temp, encoding: 'utf8' },
+);
+assert.equal(effectLint.status, 1, effectLint.stderr || effectLint.stdout);
+assert.ok(
+  JSON.parse(effectLint.stdout).diagnostics.some(
+    (issue) => issue.code === 'effecttsgo(floating-effect)' && issue.severity === 'error',
+  ),
+  effectLint.stdout,
+);
+unlinkSync(lintProbe);
 writeFileSync(
   join(temp, 'non-array-map.tsx'),
   `import type { JSX } from 'effectweb';
@@ -528,6 +561,8 @@ export function renderOption() {
 }
 `,
 );
+// Validate published declarations with both the workspace checker and stock TypeScript.
+run(process.execPath, ['node_modules/tsrs/bin/tsrs', '--noEmit'], temp);
 run(process.execPath, ['node_modules/typescript/bin/tsc', '--noEmit'], temp);
 // Negative type probes are checked by tsc above; syntax lint does not interpret @ts-expect-error.
 const lintFiles = readdirSync(temp).filter(
@@ -568,8 +603,8 @@ assert.ok(
   !bundle.includes('Could not load Lucide icon'),
   'Dynamic registry leaked into the bundle',
 );
-// Effect 4.1 adds runtime services; retain the unused-icon and registry guards above.
-assert.ok(bundle.length < 165_000, `Icon consumer unexpectedly large: ${bundle.length} bytes`);
+// Same Vite 8.4.2 build: 165,010 bytes with Effect 4.1.0, 170,063 with 4.2.1.
+assert.ok(bundle.length < 170_200, `Icon consumer unexpectedly large: ${bundle.length} bytes`);
 // Build optional integrations separately so the existing core/icon bundle budget stays meaningful.
 writeFileSync(
   join(temp, 'adapters.html'),

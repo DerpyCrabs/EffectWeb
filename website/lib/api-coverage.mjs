@@ -4,7 +4,7 @@
 // with categories must list every export of its entry point.
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { parse } from 'yuku-parser';
+import { parse } from 'yuku';
 import { modules, referencePages } from './api.mjs';
 import { reasons } from './reasons.mjs';
 
@@ -48,7 +48,8 @@ function read(file) {
   let value = parsed.get(file);
   if (!value) {
     const text = readFileSync(file, 'utf8');
-    value = { text, ...parse(text, { lang: file.endsWith('.tsx') ? 'tsx' : 'ts' }) };
+    const { program, comments } = parse(text, { lang: file.endsWith('.tsx') ? 'tsx' : 'ts' });
+    value = { text, program, comments };
     parsed.set(file, value);
   }
   return value;

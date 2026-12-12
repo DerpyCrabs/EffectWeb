@@ -199,13 +199,5 @@ describe('typed shared queries', () => {
     expect(await Effect.runPromise(model.prefetch(data, 'a'))).toBe('provided:a');
     const failure = await Effect.runPromiseExit(model.prefetch(data, ''));
     expect(failure._tag).toBe('Failure');
-    const typingOnly = () => {
-      // @ts-expect-error A service-requiring query cannot run without its service context.
-      const invalid = queryCache().prefetch(data, 'a');
-      void invalid;
-      // @ts-expect-error Query arguments keep their declared type.
-      model.invalidateQuery(data, 4);
-    };
-    void typingOnly;
   });
 });

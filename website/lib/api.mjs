@@ -1,7 +1,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { parse } from 'yuku-parser';
+import { parse } from 'yuku';
 import { reasons } from './reasons.mjs';
 import { apiCoverageProblems } from './api-coverage.mjs';
 
@@ -256,7 +256,7 @@ export function createApi(root, declarationsRoot) {
     execFileSync(
       process.execPath,
       [
-        path.join(root, '../node_modules/typescript/bin/tsc'),
+        path.join(root, '../node_modules/tsrs/bin/tsrs'),
         '-p',
         path.join(root, 'tsconfig.api.json'),
       ],
@@ -305,7 +305,7 @@ export function createApi(root, declarationsRoot) {
       else if (decl.id?.name)
         declarations.set(decl.id.name, [...(declarations.get(decl.id.name) ?? []), node]);
     }
-    const value = { text, ...parsed, declarations };
+    const value = { text, program: parsed.program, comments: parsed.comments, declarations };
     cache.set(file, value);
     return value;
   }

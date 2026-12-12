@@ -24,14 +24,14 @@ Run `npm run dev:site` to open the landing page, guides, recipes, and API refere
 - [`@effectweb/lucide`](packages/lucide): precompiled Lucide views, per-icon imports, optional Effect-based lazy loading, and raw SVG builders.
 - Adapters: [`@effectweb/tanstack-router`](packages/tanstack-router) (typed `<Link>`), [`@effectweb/tanstack-form`](packages/tanstack-form), [`@effectweb/tanstack-table`](packages/tanstack-table), [`@effectweb/keycloak`](packages/keycloak), [`@effectweb/json-render`](packages/json-render) and [`@effectweb/antd-icons`](packages/antd-icons).
 
-The runtime supports **Effect 4.x** (`^4.0.0`), with compatibility verified against Effect 4.0.0 and 4.1.0, and requires TypeScript 5.4 or newer. Compiler tooling requires Node.js 22.14+. The release workflow builds glibc Linux x64/arm64, macOS x64/arm64, and Windows x64 binaries. musl Linux and other architectures have no prebuilt package.
+The runtime supports **Effect 4.x** (`^4.0.0`), with compatibility verified against Effect 4.0.0, 4.1.0 and 4.2.1, and requires TypeScript 5.4 or newer. Compiler tooling requires Node.js 22.14+. The release workflow builds glibc Linux x64/arm64, macOS x64/arm64, and Windows x64 binaries. musl Linux and other architectures have no prebuilt package.
 
 ## Vite setup
 
 Install the runtime and compiler:
 
 ```sh
-npm install effectweb effect@4.0.0
+npm install effectweb effect@4.2.1
 npm install --save-dev @effectweb/compiler vite typescript
 ```
 
@@ -87,6 +87,8 @@ npm run test:browser
 npm run test:package
 npm run dev:site
 ```
+
+`npm ci` patches the Vite+ versions of Oxlint and tsrs with `@effect/tsgo`. Keep tsrs aligned with Vite+ when updating. The workspace uses tsrs for type checks and declarations. The package smoke test also checks the declarations with stock TypeScript and verifies that a discarded Effect triggers a lint error.
 
 `npm run fmt` uses Oxfmt and rustfmt. `npm run check` includes Oxlint, Effect diagnostics, TypeScript, and Clippy. Compiler behavior is tested from `packages/compiler/src/*.test.ts` against the built native binary; `test:compiler` runs the crate's own unit tests, which cover only source maps. Rebuild after changing runtime/compiler source; browser tests deliberately consume built packages. Unit tests exercise source modules in Node; a test file that renders starts with `// @vitest-environment happy-dom`. Renderer contract tests in `tests/unit` run the compiled fixtures under happy-dom; only behavior that needs a real browser (focus, input editing, layout, mutation records) stays in `tests/browser`, where tests run in parallel, each in its own page.
 

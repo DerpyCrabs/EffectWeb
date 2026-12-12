@@ -14,7 +14,7 @@ const ownedModel = modelOwner({ count: 0 }, { context });
 const ownedCache = ownedModel.own(queryCache(context));
 const ownedQuery = query({
   name: 'save-result',
-  load: () => Effect.flatMap(Storage, (storage) => storage.save('text')),
+  load: (text: string) => Effect.flatMap(Storage, (storage) => storage.save(text)),
 });
 observeQuery(ownedModel, ownedCache, ownedQuery, (result) => {
   const typed: AsyncResult.AsyncResult<number, 'offline'> = result;
@@ -22,3 +22,8 @@ observeQuery(ownedModel, ownedCache, ownedQuery, (result) => {
 });
 // @ts-expect-error Query observation preserves service requirements.
 observeQuery(ownedModel, queryCache(), ownedQuery, () => {});
+// @ts-expect-error A service-requiring query cannot run without its service context.
+const invalidPrefetch = queryCache().prefetch(ownedQuery, 'text');
+void invalidPrefetch;
+// @ts-expect-error Query arguments keep their declared type.
+ownedCache.invalidateQuery(ownedQuery, 4);

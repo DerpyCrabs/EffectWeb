@@ -24,7 +24,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@tanstack/form-core": "1.33.5"
+    "@tanstack/form-core": "1.33.6"
   },
   "peerDependencies": {
     "effect": "^4.0.0",

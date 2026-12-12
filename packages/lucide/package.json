@@ -41,7 +41,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@lucide/icons": "1.65.0"
+    "@lucide/icons": "1.91.0"
   },
   "peerDependencies": {
     "effect": "^4.0.0",

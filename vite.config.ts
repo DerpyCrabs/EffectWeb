@@ -127,6 +127,8 @@ export default defineConfig({
         // type-aware Effect rules report them inconsistently between runs, so they are off here.
         files: ['**/*.typecheck.ts', '**/*.typecheck.tsx'],
         rules: {
+          // Type contracts intentionally consume compile-only values with void.
+          'typescript/no-meaningless-void-operator': 'off',
           'effecttsgo/missing-effect-context': 'off',
           'effecttsgo/missing-effect-error': 'off',
         },

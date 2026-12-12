@@ -130,12 +130,10 @@ export function isActiveLocation(
   } else {
     const currentPath = removeTrailingSlash(current.pathname, router.basepath);
     const nextPath = removeTrailingSlash(next.pathname, router.basepath);
-    if (
-      !(
-        currentPath.startsWith(nextPath) &&
-        (currentPath.length === nextPath.length || currentPath[nextPath.length] === '/')
-      )
-    )
+    if (!(
+      currentPath.startsWith(nextPath) &&
+      (currentPath.length === nextPath.length || currentPath[nextPath.length] === '/')
+    ))
       return false;
   }
   if (activeOptions?.includeSearch ?? true) {

@@ -29,7 +29,7 @@
     "access": "public"
   },
   "dependencies": {
-    "@json-render/core": "0.21.3"
+    "@json-render/core": "0.24.0"
   },
   "peerDependencies": {
     "effect": "^4.0.0",
