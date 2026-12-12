@@ -1,4 +1,4 @@
-import { collection, list, mapSource, mount, observe, program, view } from 'effectweb';
+import { collection, list, mapSource, modelOwner, mount, observe, program, view } from 'effectweb';
 
 type Row = { readonly id: number; readonly x: number };
 type Model = {
@@ -115,5 +115,126 @@ export function callbackWork(pattern: Pattern, count: number, updates: number) {
     retained,
     disposed,
     subscriptionsDisposed,
+  };
+}
+
+// Search results retain a collection. A command palette filters into a fresh array on each key.
+export function selectionWork(count: number, updates: number, fresh: boolean) {
+  const rows = collection<Row>((row) => row.id);
+  const counters = { rows: 0 };
+  const picked: string[] = [];
+  const render = view<Model>((model) => {
+    const pick = model.pick;
+    if (fresh)
+      return list(
+        model.windows.slice(),
+        (row) => row.id,
+        (row) => {
+          countRow(counters);
+          return (
+            <button aria-selected={row.id === model.active} onClick={() => pick(row.id)}>
+              {row.x}
+            </button>
+          );
+        },
+      );
+    return list(rows.from(model.windows), (row) => {
+      countRow(counters);
+      return (
+        <button aria-selected={model.active === row.id} onClick={() => pick(row.id)}>
+          {row.x}
+        </button>
+      );
+    });
+  });
+  const source = program<Model, Partial<Model>>({
+    initial: {
+      windows: Array.from({ length: count }, (_, id) => ({ id, x: id })),
+      active: 0,
+      pick: (id) => picked.push(`old:${id}`),
+    },
+    update: (model, patch) => ({ model: { ...model, ...patch } }),
+  });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const mounted = mount(host, render, source);
+  const first = host.querySelector('button')!;
+  counters.rows = 0;
+  const start = performance.now();
+  for (let i = 1; i <= updates; i++) source.send({ active: i % count });
+  const elapsed = performance.now() - start;
+  const renders = counters.rows;
+  const selected = [...host.querySelectorAll('[aria-selected=true]')].map(
+    (button) => button.textContent,
+  );
+  source.send({ active: 0, pick: (id) => picked.push(`new:${id}`) });
+  const retained = host.querySelector('button') === first;
+  host.querySelectorAll('button')[1]!.click();
+  mounted.dispose();
+  source.dispose();
+  host.remove();
+  return { renders, elapsed, selected, picked, retained, disposed: !host.childNodes.length };
+}
+
+// An editor can pass a changing draft through several views with independent sources.
+export function regionWork(count: number, updates: number) {
+  const draft = modelOwner({ text: '' });
+  const fields = Array.from({ length: count }, () => modelOwner({ label: 'ready' }));
+  const fieldIds = fields.map((_, id) => id);
+  const counter = { rows: 0 };
+  let picked = '';
+  const pick = (label: string) => {
+    picked = label;
+  };
+  const Row = view<{ field: number; draft: string }>(({ field }) =>
+    observe(fields[field]!.source, (state) => {
+      countRow(counter);
+      return <button onClick={() => pick(state.label)}>{state.label}</button>;
+    }),
+  );
+  const Root = view(() =>
+    observe(draft.source, (model) => (
+      <main>
+        <input value={model.text} onInput={(e) => draft.patch({ text: e.currentTarget.value })} />
+        {list(fieldIds, (id) => (
+          <Row field={id} draft={model.text} />
+        ))}
+        {observe(fields[0]!.source, (state) => (
+          <output>
+            {state.label}
+            {model.text}
+          </output>
+        ))}
+      </main>
+    )),
+  );
+  const host = document.createElement('div');
+  document.body.append(host);
+  const mounted = mount(host, Root, {});
+  const input = host.querySelector('input')!;
+  const first = host.querySelector('button')!;
+  counter.rows = 0;
+  const start = performance.now();
+  for (let i = 1; i <= updates; i++) {
+    input.value = String(i);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  const elapsed = performance.now() - start;
+  const unrelated = counter.rows;
+  fields[0]!.patch({ label: 'new' });
+  first.click();
+  const text = host.querySelector('output')!.textContent;
+  mounted.dispose();
+  fields[0]!.patch({ label: 'disposed' });
+  for (const field of fields) field.dispose();
+  draft.dispose();
+  host.remove();
+  return {
+    elapsed,
+    unrelated,
+    renders: counter.rows,
+    picked,
+    text,
+    disposed: !host.childNodes.length,
   };
 }

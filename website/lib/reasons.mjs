@@ -86,6 +86,8 @@ export const reasons = {
     'Freeze adapter-produced data as the runtime freezes published models: in development builds a later mutation throws, production builds return the value unchanged. Copy mutable library-owned objects first; freezing them directly would freeze the upstream store.',
   shareValue:
     'Restore referential identity for unchanged branches in freshly received data. Use at ingestion boundaries when repeated server payloads would otherwise rerender unchanged views.',
+  memoProjection:
+    'Reuse a pure synchronous calculation during unrelated renders. Declare the projection once, key it by an immutable object or array and pass the other inputs explicitly. Only the latest argument tuple and result per live key are cached. Results must stay immutable.',
   memoView:
     'Supply an explicit equality comparison at a view boundary. Use only when the default identity and shallow-prop comparison does not express the relevant rendering inputs.',
   lazyView:

@@ -529,6 +529,7 @@ class DefinedContent<A> extends BuiltContent<A, never> {
     this.place(new Scope(value, unboundSend, report, settlement), build, parent, before);
   }
 }
+/* @__NO_SIDE_EFFECTS__ */
 function contentDefinition<A>(build: Build<A, never>): ContentDefinition {
   return {
     mount: (parent, before, value, report, settlement) =>
@@ -1358,7 +1359,16 @@ class ElementMount implements MountedContent {
   }
 }
 
+// Compiler hint for a capture used only in strict comparisons with one row field.
+// A null field means the inline identity already reads that exact property.
+// false compares the item itself, including repeated values with distinct keys.
+type RowComparison = readonly [
+  capture: number,
+  field: string | null | false,
+  ...otherItems: number[],
+];
 type ListValue<A> = {
+  readonly comparison: RowComparison | undefined;
   readonly rows: Rows<A> | readonly A[];
   readonly render: (item: A, index: number) => JSX.Element;
   /** The values an inline callback captures, recorded by the compiler. */
@@ -1381,6 +1391,7 @@ const listDefinition = contentDefinition<ListValue<unknown>>((scope, parent, bef
       row.set(scope.value.render(item, index));
       return row;
     },
+    () => scope.value.comparison,
   ),
 );
 type Scalar = string | number | bigint | boolean | null | undefined;
@@ -1407,25 +1418,32 @@ export function list<A>(
   second: ((item: A, index: number) => JSX.Element) | ((item: A, index: number) => Identity),
   third?: ((item: A, index: number) => JSX.Element) | readonly unknown[],
   fourth?: readonly unknown[] | boolean,
-  fifth?: boolean,
+  fifth?: boolean | RowComparison,
+  sixth?: RowComparison,
 ): JSX.Element {
-  // The compiler appends callback identity, captured values and index usage.
+  // The optional trailing hint keeps captures compatible with earlier runtimes.
   if (typeof third === 'function')
     return new SlotPlacement(listDefinition, {
       rows: keyed(rows as readonly A[], second as (item: A, index: number) => Identity),
       render: third,
       captured: fourth,
       indexUsed: fifth ?? true,
+      comparison: sixth,
     });
   return new SlotPlacement(listDefinition, {
     rows,
     render: second as (item: A, index: number) => JSX.Element,
     captured: third,
     indexUsed: typeof fourth === 'boolean' ? fourth : true,
+    comparison: fifth,
   });
 }
 
-type Observation = { source: Source<unknown>; render: (value: unknown) => JSX.Element };
+type Observation = {
+  source: Source<unknown>;
+  render: (value: unknown) => JSX.Element;
+  captures: readonly unknown[] | null;
+};
 const observationDefinition = contentDefinition<Observation>((scope, parent, before) => {
   let unsubscribe = () => {};
   let source = scope.value.source;
@@ -1438,7 +1456,10 @@ const observationDefinition = contentDefinition<Observation>((scope, parent, bef
     child,
     parent,
     before,
-    () => [child.value, scope.value.render],
+    () => {
+      const { captures, render, source } = scope.value;
+      return captures ? [child.value, source, ...captures] : [child.value, render];
+    },
     () => scope.value.render(child.value),
   );
   const connect = () => {
@@ -1465,8 +1486,13 @@ const observationDefinition = contentDefinition<Observation>((scope, parent, bef
 });
 
 /** Render a declared source in its own subscribed region. No dependencies are inferred. */
-export function observe<A>(source: Source<A>, render: (value: A) => JSX.Element): JSX.Element {
-  return new SlotPlacement(observationDefinition, { source, render });
+export function observe<A>(source: Source<A>, render: (value: A) => JSX.Element): JSX.Element;
+export function observe<A>(
+  source: Source<A>,
+  render: (value: A) => JSX.Element,
+  captures: readonly unknown[] | null = null,
+): JSX.Element {
+  return new SlotPlacement(observationDefinition, { source, render, captures });
 }
 export interface PortalProps {
   readonly children?: JSX.Element;
@@ -2452,26 +2478,30 @@ function dispatchDelegated(event: Event) {
   delegatedThrough.set(event, host);
   const origin = path[0];
   const skipDisabled = disabledEvents.has(event.type);
-  let current: Node = host;
-  // Handlers see the element they are written on, in the phase its own listener would see.
-  Object.defineProperty(event, 'currentTarget', { configurable: true, get: () => current });
-  Object.defineProperty(event, 'eventPhase', {
-    configurable: true,
-    get: () => (current === origin ? 2 : 3),
-  });
+  let current: Node | undefined;
   try {
     for (let index = start; index <= end; index++) {
       const node = path[index] as Delegating;
       const binding = delegatedHandlers(node)[key];
       if (binding && !(skipDisabled && node.disabled)) {
+        if (!current) {
+          // Handlers see the element they are written on, in the phase its own listener would see.
+          Object.defineProperty(event, 'currentTarget', { configurable: true, get: () => current });
+          Object.defineProperty(event, 'eventPhase', {
+            configurable: true,
+            get: () => (current === origin ? 2 : 3),
+          });
+        }
         current = node;
         binding.handleEvent(event);
         if (event.cancelBubble) break;
       }
     }
   } finally {
-    delete (event as { currentTarget?: unknown }).currentTarget;
-    delete (event as { eventPhase?: unknown }).eventPhase;
+    if (current) {
+      delete (event as { currentTarget?: unknown }).currentTarget;
+      delete (event as { eventPhase?: unknown }).eventPhase;
+    }
   }
 }
 const armedKey = (type: string) => `$ew:armed:${type}`;
@@ -2496,6 +2526,8 @@ function dispatchNonBubblingOnce(event: Event) {
 /** Reset progress once per dispatch, including redispatch of the same Event. */
 function beginDelegatedDispatch(event: Event) {
   if (!event.bubbles) armNonBubbling(event);
+  // Only redispatch needs to clear a previously reached host.
+  if (!delegatedThrough.has(event)) return;
   const path = event.composedPath();
   for (let index = path.length - 1; index >= 0; index--) {
     if (delegationHosts.has(path[index] as Node)) {
@@ -2649,6 +2681,55 @@ export interface Row<A> {
   update(item: A, index: number): void;
   dispose(): void;
 }
+// If only the selected value changed, the callback observes just a boolean.
+function changedComparison(
+  hint: RowComparison | undefined,
+  before: readonly unknown[],
+  after: readonly unknown[],
+) {
+  if (!hint || before.length !== after.length) return;
+  const [first, field] = hint;
+  let slot = -1;
+  for (let i = 0; i < after.length; i++) {
+    if (Object.is(before[i], after[i])) continue;
+    if (slot !== -1 || (i !== first && !hint.includes(i, 2))) return;
+    slot = i;
+  }
+  if (slot === -1) return;
+  return { field, previous: before[slot], next: after[slot] };
+}
+
+const opaqueField = Symbol('opaque row field');
+function rowField(item: unknown, field: string | false): unknown {
+  if (field === false) return item;
+  // Don't invoke getters, including guarded reads the callback might never make.
+  if (item === null || typeof item !== 'object') return opaqueField;
+  try {
+    const property = Object.getOwnPropertyDescriptor(item, field);
+    if (!property || !('value' in property)) return opaqueField;
+    // A proxy can expose a different value from its backing property.
+    return Reflect.get(item, field);
+  } catch {
+    // Exotic objects may reject introspection. Let the original callback decide.
+    return opaqueField;
+  }
+}
+
+function comparisonChanged(value: unknown, change: { previous: unknown; next: unknown }) {
+  return value === opaqueField || (value === change.previous) !== (value === change.next);
+}
+
+function outerAffectsRow(
+  change: ReturnType<typeof changedComparison>,
+  item: unknown,
+  identity: unknown,
+) {
+  return (
+    !change ||
+    comparisonChanged(change.field === null ? identity : rowField(item, change.field), change)
+  );
+}
+
 /**
  * Keyed rows before `before`. `create` builds one row into the detached fragment it is given;
  * rows keep their identity, DOM and state across edits, filtering and reordering. Internal:
@@ -2662,6 +2743,7 @@ export function keyedRows<M, E, A>(
   outer: Dependencies,
   indexUsed: boolean | (() => boolean),
   create: (item: A, index: number, fragment: DocumentFragment) => Row<A>,
+  comparison?: () => RowComparison | undefined,
 ): ContentRange {
   const end = ownerDocument(parent).createComment('');
   parent.insertBefore(end, before);
@@ -2669,6 +2751,8 @@ export function keyedRows<M, E, A>(
   let reconciled = true;
   let previousList: Rows<A> | readonly A[] | undefined;
   let previousOuter: readonly unknown[] = [];
+  // Proved once per immutable list. No second index or additional row references.
+  let identityField: string | false | undefined;
   let previousIdentities: readonly (A | Identity)[] = [];
   /** The rows in document order, parallel to `previousIdentities`. */
   let ordered: Row<A>[] = [];
@@ -2697,12 +2781,36 @@ export function keyedRows<M, E, A>(
     const next = read();
     const nextOuter = outer();
     const outerChanged = !equal(previousOuter, nextOuter);
+    const changed =
+      completed && outerChanged
+        ? changedComparison(comparison?.(), previousOuter, nextOuter)
+        : undefined;
     if (completed && next === previousList) {
-      if (outerChanged) for (const row of rows.values()) row.update(row.item, row.index);
+      if (changed && (changed.field === null || identityField === changed.field)) {
+        const previous = rows.get(changed.previous as Identity);
+        const current = rows.get(changed.next as Identity);
+        if (previous !== current) {
+          if (previous) previous.update(previous.item, previous.index);
+          if (current && !scope.disposed) current.update(current.item, current.index);
+        }
+      } else if (outerChanged) {
+        let matchesKeys = true;
+        for (const row of rows.values()) {
+          if (changed && changed.field !== null) {
+            const value = rowField(row.item, changed.field);
+            if (value !== previousIdentities[row.index]) matchesKeys = false;
+            if (!comparisonChanged(value, changed)) continue;
+          }
+          row.update(row.item, row.index);
+          if (scope.disposed) return;
+        }
+        if (changed && matchesKeys) identityField = changed.field ?? undefined;
+      }
       previousOuter = nextOuter;
       reconciled = true;
       return;
     }
+    identityField = undefined;
     const collection = 'items' in next ? next : undefined;
     const items = collection ? collection.items : (next as readonly A[]);
     // A list filling its container can clear the DOM in one operation. Root lists
@@ -2730,24 +2838,36 @@ export function keyedRows<M, E, A>(
       reconciled = true;
       return;
     }
-    // Rows of a collection were validated when the collection produced them.
+    // Inline keys can reuse a proven unique sequence only after a complete reconciliation.
+    // Switching from a plain array may leave opaque occurrence tokens in previousIdentities.
+    const verified =
+      completed &&
+      previousList &&
+      'items' in previousList &&
+      rows.size === previousIdentities.length
+        ? (previousIdentities as readonly Identity[])
+        : undefined;
     const identities: readonly (A | Identity)[] = collection
-      ? identitiesOf(collection)
+      ? identitiesOf(collection, verified)
       : valueIdentities(items);
     const tracksIndex = typeof indexUsed === 'function' ? indexUsed() : indexUsed;
     // The same rows in the same order: an edit, with nothing to add, remove or move.
     if (completed && identities.length === previousIdentities.length) {
       let same = true;
-      for (let index = 0; index < identities.length; index++)
-        if (identities[index] !== previousIdentities[index]) {
-          same = false;
-          break;
-        }
+      if (identities !== previousIdentities)
+        for (let index = 0; index < identities.length; index++)
+          if (identities[index] !== previousIdentities[index]) {
+            same = false;
+            break;
+          }
       if (same) {
         for (let index = 0; index < items.length; index++) {
           const row = ordered[index]!;
           const item = items[index]!;
-          if (outerChanged || row.item !== item) {
+          if (
+            row.item !== item ||
+            (outerChanged && outerAffectsRow(changed, item, identities[index]))
+          ) {
             row.update(item, index);
             if (scope.disposed) return;
           }
@@ -2800,7 +2920,7 @@ export function keyedRows<M, E, A>(
     let fragment: DocumentFragment | undefined;
     const nextOrdered: Row<A>[] = [];
     let previousIndex = -1;
-    let appended = false;
+    let insertion: Row<A> | undefined;
     // Failed rendering can leave row indices ahead of the actual DOM order.
     let orderChanged = !completed;
     try {
@@ -2809,7 +2929,7 @@ export function keyedRows<M, E, A>(
         const row = rows.get(key);
         const item = items[index]!;
         if (!row) {
-          appended = true;
+          if (insertion) orderChanged = true;
           fragment ??= buildFragment(target);
           const mark = fragment.lastChild;
           let created: Row<A>;
@@ -2828,19 +2948,25 @@ export function keyedRows<M, E, A>(
           rows.set(key, created);
           nextOrdered[index] = created;
         } else {
-          // New rows enter at the end; retained rows need moves only if their relative
-          // order changes or they follow a new row in the requested order.
-          if (appended || row.index < previousIndex) orderChanged = true;
+          // A single contiguous run can enter directly at its final position. Multiple
+          // runs or reordered survivors still need the general move algorithm.
+          if (fragment && !insertion) insertion = row;
+          if (row.index < previousIndex) orderChanged = true;
           previousIndex = row.index;
           nextOrdered[index] = row;
-          if (outerChanged || row.item !== item || (tracksIndex && row.index !== index)) {
+          if (
+            row.item !== item ||
+            (tracksIndex && row.index !== index) ||
+            (outerChanged && outerAffectsRow(changed, item, identities[index]))
+          ) {
             row.update(item, index);
             if (scope.disposed) return;
           } else row.index = index;
         }
       }
     } finally {
-      if (fragment?.firstChild && !scope.disposed) target.insertBefore(fragment, end);
+      if (fragment?.firstChild && !scope.disposed)
+        target.insertBefore(fragment, orderChanged ? end : (insertion?.range?.start ?? end));
     }
     if (orderChanged) {
       const positions = new Map(previousIdentities.map((key, index) => [key, index]));

@@ -407,7 +407,9 @@ export const Rows = view((model, send) => {
   const code = compileSource(source, 'captures.tsx').code.replace(/\s+/gu, '');
   // Outer values are listed once; a longer path under a listed one adds nothing; a called
   // member depends on its receiver; reassigned module state is compared by value.
-  expect(code).toContain(',[_ew_c0,selected,send,model?.labels?.short,model?.rows,total],false)');
+  expect(code).toContain(
+    ',[_ew_c0,selected,send,model?.labels?.short,model?.rows,total],false,[1,"id"])',
+  );
   expect(code).toContain('(row)=>row.id,(row)=>_ew_jsx');
   expect(code).toMatch(/row\.name\),\[_ew_c1\],false\)/u);
   // A reassigned local and a callback declared elsewhere are left to identity comparison.
@@ -420,6 +422,42 @@ const captured = (body: string) =>
     /\s+/gu,
     '',
   );
+it('reuses a direct inline identity only for the same compared field', () => {
+  const code = (key: string) =>
+    captured(`view(m => list(m.rows, ${key}, r => <b>{r.id === m.active}</b>))`);
+  expect(code('item => item.id')).toContain('],false,[1,null])');
+  for (const key of [
+    'item => item.key',
+    'item => m.id',
+    'item => keyOf(item)',
+    '(item = fallback) => item.id',
+  ])
+    expect(code(key)).toContain('],false,[1,"id"])');
+});
+
+it('marks a strict row comparison after removing redundant capture paths', () => {
+  const code = captured(`view(m => list(m.rows, r => r.id, (r,i) =>
+    <b title={m.text.label}>{m.text}{m.focus === r.key}{r.key !== m.focus}{i}</b>))`);
+  expect(code).toContain('[_ew_c0,m?.text,m?.focus],true,[2,"key"])');
+});
+
+it.each([
+  'r.id == m.selected',
+  'r.id === m.selected && r.group === m.selected',
+  'r.id === m.selected ? m.selected : ""',
+  'r.id === m.selected ? m.selected.label : ""',
+  'r.id === m.selected && show(m)',
+  'r.id === m.selected && (() => m.selected)',
+  'r.id === m.selected && (() => m.selected())',
+  'r.id === m.selected && rows.some(r => r.id === m.selected)',
+  'r.profile.id === m.selected',
+  'r[key] === m.selected',
+  'lookup(r) === m.selected',
+])('uses ordinary captures for ambiguous row dependence: %s', (expression) => {
+  const code = captured(`view(m => list(m.rows, r => <b>{${expression}}</b>))`);
+  expect(code).toContain('],false)');
+});
+
 it.each([
   [
     'an outer row is a captured value of a nested list',
@@ -692,4 +730,56 @@ it('locates profiling callbacks without wrapping shadowed or unrelated imports',
   expect(dev.match(/\.profileFunction\(/gu)).toHaveLength(2);
   expect(dev).toMatch(/"file":\s*"profile\.tsx"/u);
   expect(compileSource(source, 'profile.tsx').code).not.toContain('profileFunction');
+});
+
+it('records lexical inputs of an aliased observe without evaluating properties', () => {
+  const code = compileSource(
+    `import { observe as region, view } from 'effectweb';
+     export const App = view(({ source, detail, pick }) =>
+       region(source, s => s.open ? <button onClick={() => pick.send(detail.id)}>{detail.name}</button> : null));`,
+    'regions.tsx',
+  ).code.replace(/\s+/gu, '');
+  expect(code).toContain(',[_ew_c0,pick,detail])');
+  expect(code).not.toContain('detail?.');
+});
+
+it.each([
+  'const result = observe(source, () => <b onClick={() => pick(result)}/>); return result;',
+  'let count = 0; const result = observe(source, () => <i>{count}</i>); count++; return result;',
+  'const result = observe(source, () => <b>{later}</b>); const later = 1; return result;',
+  'const observe = other; return observe(source, () => <i/>);',
+  'return observe(source, () => <i>{this.title}</i>);',
+  'return observe(...args, () => <i/>);',
+  'return observe(source, s => <i>{other.fetch(s.id)}</i>);',
+  'return observe(source, s => <i>{other[method](s.id)}</i>);',
+  'return observe(source, s => <i>{read()}</i>);',
+  'return observe(source, s => <i onClick={other.handler(s.id)}/>);',
+])('keeps observe callback identity for %s', (body) => {
+  const code = compileSource(
+    `import { observe, view } from 'effectweb'; export const App = view(() => { ${body} });`,
+    'regions.tsx',
+  ).code;
+  expect(code).not.toContain('_ew_c0');
+});
+
+it('keeps component prop captures separate from the enclosing observation', () => {
+  const code = compileSource(
+    `import { observe, view } from 'effectweb';
+     export const App = view(() => observe(source, s => <Comp onClick={() => other.handler(s.id)}/>));`,
+    'regions.tsx',
+  ).code.replace(/\s+/gu, '');
+  expect(code).toContain('.captured(()=>other.handler(s.id),[_ew_c0,s?.id])');
+  expect(code).not.toContain('_ew_c1');
+});
+
+it('marks only strict, independent comparisons with the entire row', () => {
+  const code = (expr: string) => captured(`view(m => list(m.rows, n => <b>{${expr}}</b>))`);
+  expect(code('n === m.active || m.hovered !== n')).toContain('],false,[1,false,2])');
+  for (const expr of [
+    'n == m.active',
+    'n === m.active && m.active',
+    'n === m.active || n.id === m.active',
+    'n === m.active && f(m)',
+  ])
+    expect(code(expr)).toContain('],false)');
 });

@@ -13,31 +13,50 @@ export interface Rows<A> {
 
 // Keys are retained only with their immutable rows; custom Rows still validate at render time.
 const rowIdentities = new WeakMap<object, readonly Identity[]>();
-export function identitiesOf<A>(rows: Rows<A>): readonly Identity[] {
+export function identitiesOf<A>(
+  rows: Rows<A>,
+  previous?: readonly Identity[],
+): readonly Identity[] {
   return (
     rowIdentities.get(rows) ??
     (rows.validated
       ? Array.from(rows.items, (item, index) => rows.identity(item, index))
-      : validateIdentities(rows.items, (item, index) => rows.identity(item, index)))
+      : validateIdentities(rows.items, (item, index) => rows.identity(item, index), previous))
   );
 }
 
 /** Validate without retaining values. Positions are zero-based array indices. */
-export function validateIdentities<A, K>(
+function validateIdentities<A>(
   items: readonly A[],
-  identity: (item: A, index: number) => K,
-): K[] {
-  const seen = new Map<K, number>();
-  return Array.from(items, (item, index) => {
+  identity: (item: A, index: number) => Identity,
+  previous?: readonly Identity[],
+): readonly Identity[] {
+  // A matching prefix of previously unique keys is itself unique. Evaluate the key exactly
+  // once per item, but build a duplicate index only when the sequence actually changes.
+  let seen: Map<Identity, number> | undefined;
+  let keys: Identity[] | undefined;
+  let index = 0;
+  for (const item of items) {
     const key = identity(item, index);
-    const previous = seen.get(key);
-    if (previous !== undefined)
+    if (!seen && previous && index < previous.length && Object.is(previous[index], key)) {
+      index++;
+      continue;
+    }
+    if (!seen || !keys) {
+      seen = new Map();
+      keys = previous?.slice(0, index) ?? [];
+      for (let i = 0; i < index; i++) seen.set(keys[i]!, i);
+    }
+    const duplicate = seen.get(key);
+    if (duplicate !== undefined)
       throw new Error(
-        `Duplicate collection identity ${JSON.stringify(key)} at indices ${previous} and ${index}. Identity must be unique within the collection; use a composite domain identity when IDs are only locally unique.`,
+        `Duplicate collection identity ${JSON.stringify(key)} at indices ${duplicate} and ${index}. Identity must be unique within the collection; use a composite domain identity when IDs are only locally unique.`,
       );
-    seen.set(key, index);
-    return key;
-  });
+    seen.set(key, index++);
+    keys.push(key);
+  }
+  if (keys) return keys;
+  return previous?.length === index ? previous : (previous?.slice(0, index) ?? []);
 }
 
 /** Cached, validated rows for one identity. Sharing lives in `collection` so lists do not pull it in. */

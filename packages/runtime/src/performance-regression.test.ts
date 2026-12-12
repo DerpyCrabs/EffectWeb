@@ -94,3 +94,26 @@ it('snapshot bookkeeping remains one visit per nested data record', async () => 
   expect(visits).toBe(1000);
   expect(Object.isFrozen(value.rows[999])).toBe(true);
 });
+
+it('projects only changed inputs for independent views over large collections', async () => {
+  const { memoProjection } = await import('./advanced.js');
+  const a = Array.from({ length: 2000 }, (_, i) => i);
+  const b = a.slice();
+  let calls = 0;
+  const select = memoProjection((rows: readonly number[], limit: number) => {
+    calls++;
+    return rows.filter((x) => x < limit);
+  });
+  const first = select(a, 20);
+  const second = select(b, 10);
+  expect(second).not.toBe(first);
+  for (let i = 0; i < 100; i++) {
+    expect(select(a, 20)).toBe(first);
+    expect(select(b, 10)).toBe(second);
+  }
+  expect(calls).toBe(2);
+  expect(select(a, 30)).toHaveLength(30);
+  expect(select(a, 20)).not.toBe(first);
+  expect(calls).toBe(4);
+  expect(Object.isFrozen(first)).toBe(true);
+});

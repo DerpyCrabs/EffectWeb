@@ -19,6 +19,10 @@ The gates count work, rather than assert machine-dependent millisecond limits:
 - 1, 48, 192 keyed windows: unrelated publications render zero windows;
   100 single-window moves render exactly 100 windows, retain DOM identity,
   and dispose all mounted content.
+- 1,000 rows and 100 selection changes: a retained collection (search results)
+  and a freshly filtered array (command palette) each run 200 row callbacks.
+  The selected field is used only in strict comparisons with the row ID.
+  Changing the click handler also refreshes unselected rows.
 - 48 windows and 100 focus changes: named snapshot getters, narrow inline getter captures and snapshot
   props render only the 199 affected children. Opaque whole-model helpers remain a
   conservative control (4,800 child renders). Stable
@@ -26,6 +30,9 @@ The gates count work, rather than assert machine-dependent millisecond limits:
   running 4,800 constant-time projections. Every variant verifies changed data,
   the latest event handler, retained DOM, and disposal. Create selected sources
   outside views; creating them during render defeats their subscription lifetime.
+- 100 input events with 48 independent observations: zero unrelated renders,
+  one render when a field publishes, current click and output values, and no
+  further renders after disposal.
 - 48 selected subscribers, with 100 or 10,000 retained records: one shared
   projection per publication, zero notifications for unrelated progress,
   no retained subscriptions after disposal. A whole-state subscriber is an

@@ -167,3 +167,24 @@ it('shares an appended suffix after aligned edits and moves, and still rejects d
   expect(moved[2]).toBe(previous[0]);
   expect(() => rows.share(previous, [...previous, { id: 0 }])).toThrow(/Duplicate/);
 });
+
+it('reuses verified inline keys and diagnoses collisions against the matching prefix', async () => {
+  const { identitiesOf, keyed } = await import('./collection.js');
+  const visited: number[] = [];
+  const keys = (items: number[], previous?: readonly number[]) =>
+    identitiesOf(
+      keyed(items, (id, index) => {
+        visited.push(index);
+        return id;
+      }),
+      previous,
+    );
+  const previous = [0, 1, Number.NaN, 3];
+  expect(keys(previous.slice(), previous)).toBe(previous);
+  expect(visited).toEqual([0, 1, 2, 3]);
+  expect(keys([0, 1], previous)).toEqual([0, 1]);
+  expect(keys([0, 1, 4, 5], previous)).toEqual([0, 1, 4, 5]);
+  expect(() => keys([0, 1, Number.NaN, Number.NaN], previous)).toThrow('indices 2 and 3');
+  expect(() => keys([0, 1, -0], previous)).toThrow('indices 0 and 2');
+  expect(previous).toEqual([0, 1, Number.NaN, 3]);
+});

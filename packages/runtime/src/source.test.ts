@@ -549,3 +549,89 @@ it('invalidates dormant descendants when a transparent wrapper publishes without
   stop();
   expect(listeners.size).toBe(0);
 });
+
+it('keeps a subscription added during dispatch in sync after a read ahead and rollback', () => {
+  let current = 0;
+  let publish = (_value: number) => {};
+  const selected = mapSource(
+    {
+      model: () => current,
+      subscribe(listener: (value: number) => void) {
+        publish = listener;
+        return () => {};
+      },
+    },
+    (x) => x,
+  );
+  const seen: string[] = [];
+  let stopLater = () => {};
+  let stopRemoved = () => {};
+  const stopFirst = selected.subscribe((value) => {
+    seen.push('first:' + value);
+    if (value === 1) {
+      stopRemoved();
+      current = 2;
+      stopLater = selected.subscribe((x) => seen.push('later:' + x));
+      current = 1;
+      selected.model();
+    }
+  });
+  stopRemoved = selected.subscribe(() => seen.push('removed'));
+  publish((current = 1));
+  expect(seen).toEqual(['first:1']);
+  publish(1);
+  publish(1);
+  publish((current = 3));
+  expect(seen).toEqual(['first:1', 'later:1', 'first:3', 'later:3']);
+  stopLater();
+  stopFirst();
+});
+
+it('finishes a nested publication that returns to the last fully delivered value', () => {
+  let current = 0;
+  let publish = (_value: number) => {};
+  const selected = mapSource(
+    {
+      model: () => current,
+      subscribe(listener: (value: number) => void) {
+        publish = listener;
+        return () => {};
+      },
+    },
+    (x) => x,
+  );
+  const seen: number[] = [];
+  const first = selected.subscribe((x) => {
+    seen.push(x);
+    if (x === 2) publish((current = 1));
+  });
+  const last = selected.subscribe((x) => seen.push(10 * x));
+  publish((current = 1));
+  publish((current = 2));
+  publish(1);
+  expect(seen).toEqual([1, 10, 2, 1]);
+  first();
+  last();
+});
+
+it('distinguishes projection arguments and caches only successful results', async () => {
+  const { memoProjection } = await import('./advanced.js');
+  const key = {};
+  let calls = 0;
+  const read = memoProjection((_: object, ...args: (number | undefined)[]) => {
+    calls++;
+    if (args[0] === 42) throw Error('retry');
+    return args[0];
+  });
+  expect(read(key)).toBeUndefined();
+  expect(read(key)).toBeUndefined();
+  expect(read(key, undefined)).toBeUndefined();
+  expect(calls).toBe(2);
+  expect(read(key, 0)).toBe(0);
+  expect(read(key, -0)).toBe(-0);
+  expect(read(key, Number.NaN)).toBeNaN();
+  expect(() => read(key, 42)).toThrow('retry');
+  expect(() => read(key, 42)).toThrow('retry');
+  expect(read(key, Number.NaN)).toBeNaN();
+  expect(calls).toBe(7);
+});

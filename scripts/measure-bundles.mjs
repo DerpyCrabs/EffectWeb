@@ -56,8 +56,8 @@ try {
   for (const [name, gzipLimit] of [
     ['keycloak', 20_000],
     ['tanstack-form', 30_000],
-    // Effect 4.2.1: 24,088 gzip bytes. With Effect 4.1.0 the same entry was 22,693.
-    ['mount', 24_400],
+    // Effect 4.2.1: 20,587 gzip bytes with unused list and observation definitions removed.
+    ['mount', 21_000],
   ]) {
     const output = await buildEsbuild({
       stdin: {

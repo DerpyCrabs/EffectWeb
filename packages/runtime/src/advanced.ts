@@ -7,6 +7,7 @@ export { protectSnapshot } from './snapshot.js';
 export { shareValue, type ShareFields } from './share.js';
 
 // Explicit rendering optimizations
+export { memoProjection } from './source.js';
 export { memoView } from './dom.js';
 export { lazyView, type LazyViewOptions } from './lazy.js';
 

@@ -159,9 +159,13 @@ run(process.execPath, ['base-ui-smoke.mjs'], temp);
 const { collection } = await import(
   pathToFileURL(join(temp, 'node_modules/effectweb/dist/collection.js')).href
 );
-const { shareValue } = await import(
-  pathToFileURL(join(temp, 'node_modules/effectweb/dist/share.js')).href
+const { shareValue, memoProjection } = await import(
+  pathToFileURL(join(temp, 'node_modules/effectweb/dist/advanced.js')).href
 );
+const pageOf = memoProjection((rows, start) => rows.slice(start, start + 2));
+const records = [1, 2, 3];
+assert.equal(pageOf(records, 0), pageOf(records, 0));
+assert.deepEqual(pageOf(records, 1), [2, 3]);
 const entities = collection((item) => item.id);
 const previousEntities = {
   items: [
@@ -603,8 +607,8 @@ assert.ok(
   !bundle.includes('Could not load Lucide icon'),
   'Dynamic registry leaked into the bundle',
 );
-// Same Vite 8.4.2 build: 165,010 bytes with Effect 4.1.0, 170,063 with 4.2.1.
-assert.ok(bundle.length < 170_200, `Icon consumer unexpectedly large: ${bundle.length} bytes`);
+// Vite 8.4.2 + Effect 4.2.1: 171,461 characters including keyed updates and projection dispatch.
+assert.ok(bundle.length < 171_600, `Icon consumer unexpectedly large: ${bundle.length} characters`);
 // Build optional integrations separately so the existing core/icon bundle budget stays meaningful.
 writeFileSync(
   join(temp, 'adapters.html'),

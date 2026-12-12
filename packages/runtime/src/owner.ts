@@ -294,7 +294,10 @@ export function createModelOwner<Model extends object, R>(
             : patchModel(next, operation.changes);
         // Reuse the immediate publication, but keep queued writes as compact patches:
         // retaining a wide snapshot for every reentrant write multiplies peak memory.
-        if (!sending) operation.model = next;
+        if (!sending) {
+          if (operations.length === 1 && next === accepted) return;
+          operation.model = next;
+        }
       }
     // Commands and publication callbacks can enqueue patches while the program is draining.
     // Reads observe accepted writes immediately; views still receive committed publications.

@@ -68,7 +68,7 @@ Use [owned DOM measurements](/docs/dom-measurement/) when cooperating bindings n
 ## Import paths
 
 - `effectweb`: everything an application normally needs.
-- `effectweb/advanced`: building adapters (`projectionSource`, `shareValue`), custom render comparison (`memoView`) and views loaded on demand (`lazyView`). Use it only when nothing in `effectweb` fits.
+- `effectweb/advanced`: building adapters (`projectionSource`, `shareValue`), expensive pure calculations (`memoProjection`), custom render comparison (`memoView`) and views loaded on demand (`lazyView`). Use it only when nothing in `effectweb` fits.
 - `effectweb/testing`: test helpers.
 - `effectweb/profiling`: opt-in development capture and report APIs; the Vite `profile` option installs the browser interface.
 - `effectweb/dom` is the compiler's output target. Do not import it.

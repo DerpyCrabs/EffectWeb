@@ -552,3 +552,21 @@ it('treats native mount composition as a description without allowing render-tim
       view(model => <div use={composeMounts([localStorage.setItem('key', model.value)])} />);`),
   ).toThrow();
 });
+
+it('checks the actual projection body when a memoized function is used in render', () => {
+  const projection = (body: string) => `import { memoProjection as memo } from 'effectweb/advanced';
+    const project = memo((rows, count) => ${body});
+    view(m => <p>{project(m.rows, m.limit)}</p>);`;
+  expect(() => checkRender(projection('rows.slice(0, count).length'))).not.toThrow();
+  expect(() => checkRender(projection('Math.random()'))).toThrow(/random|ambient/iu);
+  expect(() => checkRender(projection('rows.push(count)'))).toThrow(/mutat|borrow|push/iu);
+});
+
+it('flags constructing a fresh projection in a render', () => {
+  const result = lint(
+    `import {view} from 'effectweb'; import {memoProjection} from 'effectweb/advanced';
+   view(m=>{const select = memoProjection(rows => rows.length); return <p>{select(m.rows)}</p>});`,
+    'projection.tsx',
+  );
+  expect(result.map((issue) => issue.code)).toContain('EW3004');
+});

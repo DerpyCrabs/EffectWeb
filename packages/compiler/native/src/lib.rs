@@ -292,7 +292,7 @@ pub fn compile_source(source: &str, filename: &str, options: &str) -> Result<Str
                 source,
                 filename,
                 span,
-                "This is created during render, so every update rebuilds it: a source resubscribes, a collection loses its row cache. Create it once at module or controller scope (const total = mapSource(owner.source, (s) => s.total); const byCode = collection(...)) and use that inside the view, or write the identity inline with list(rows, identity, render).",
+                "This is created during render, so every update rebuilds it: a source resubscribes, a collection or projection loses its cache. Create it once at module or controller scope (const total = mapSource(owner.source, (s) => s.total); const byCode = collection(...)) and use that inside the view, or write the identity inline with list(rows, identity, render).",
             );
             diagnostic.code = "EW3004".into();
             diagnostic.category = "identity".into();
@@ -302,11 +302,13 @@ pub fn compile_source(source: &str, filename: &str, options: &str) -> Result<Str
     }
     let mut compiler = lower::Lower::new(source, filename, options.development);
     if !options.diagnostics_only {
-        let semantic = SemanticBuilder::new().build(&program);
+        let semantic = SemanticBuilder::new()
+            .with_build_nodes(true)
+            .build(&program);
         // Inner JSX is lowered around these insertions, so they are recorded first.
         let (edits, sites) = list_captures::insertions(
             &program,
-            semantic.semantic.scoping(),
+            &semantic.semantic,
             import_source,
             &compiler.prefix,
             &compiler.runtime,
@@ -446,7 +448,7 @@ mod tests {
         );
         assert!(
             code.contains(
-                ",[_ew_c0,model?.selected,send,model?.labels?.short?.length,model?.rows],false)"
+                ",[_ew_c0,model?.selected,send,model?.labels?.short?.length,model?.rows],false,[1,\"id\"])"
             ),
             "{code}"
         );

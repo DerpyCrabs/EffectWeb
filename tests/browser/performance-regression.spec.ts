@@ -27,6 +27,30 @@ test('callback boundaries skip unchanged chrome without retaining stale values o
   }
 });
 
+for (const fresh of [false, true]) {
+  test(`selection renders only the old and new rows (${fresh ? 'filtered array' : 'retained collection'})`, async ({
+    page,
+  }, testInfo) => {
+    await page.goto('/tests/performance/');
+    await page.waitForFunction(() => Boolean(window.performanceFixture));
+    const result = await page.evaluate(
+      (fresh) => window.performanceFixture.selectionWork(1000, 100, fresh),
+      fresh,
+    );
+    expect(result).toMatchObject({
+      renders: 200,
+      selected: ['100'],
+      picked: ['new:1'],
+      retained: true,
+      disposed: true,
+    });
+    await testInfo.attach('selection', {
+      body: JSON.stringify(result),
+      contentType: 'application/json',
+    });
+  });
+}
+
 test('equivalent style snapshots skip reconciliation; changed fields alone write CSS', async ({
   page,
 }) => {
@@ -74,4 +98,23 @@ test('style avoidance preserves declaration order, resets, priorities and class 
   expect(result.shorthandPriority).toBe('');
   expect(result.unchangedAdditions).toBe(0);
   expect(result.classes).toBe('replacement selected');
+});
+
+test('typing keeps independent observations idle and dependent ones current', async ({
+  page,
+}, testInfo) => {
+  await page.goto('/tests/performance/');
+  await page.waitForFunction(() => Boolean(window.performanceFixture));
+  const result = await page.evaluate(() => window.performanceFixture.regionWork(48, 100));
+  expect(result).toMatchObject({
+    unrelated: 0,
+    renders: 1,
+    picked: 'new',
+    text: 'new100',
+    disposed: true,
+  });
+  await testInfo.attach('regions', {
+    body: JSON.stringify(result),
+    contentType: 'application/json',
+  });
 });

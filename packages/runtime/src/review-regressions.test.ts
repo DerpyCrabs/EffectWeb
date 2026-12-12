@@ -6,12 +6,13 @@ import { Effect, Exit } from 'effect';
 import * as AsyncResult from 'effect/reactivity/AsyncResult';
 import { compile } from '../../compiler/src/compile.js';
 import * as dom from './dom.js';
+import { entities } from './collection.js';
 import { modelOwner } from './owner.js';
 import { protectSnapshot } from './snapshot.js';
 import { controlledEffect } from './testing.js';
 
 function compiledView<M>(render: string): dom.View<M, never> {
-  const source = `import { view, list } from 'effectweb'; export const App = view(${render});`;
+  const source = `import { view, list, observe } from 'effectweb'; export const App = view(${render});`;
   const code = transformSync(compile(source, 'regression.tsx').code, { format: 'cjs' }).code;
   const module = { exports: {} as { App: dom.View<M, never> } };
   runInNewContext(code, { module, exports: module.exports, require: () => dom });
@@ -243,6 +244,319 @@ it('honors ancestor capture cancellation before a nonbubbling target handler', (
   );
   host.querySelector('input')!.dispatchEvent(new Event('change'));
   expect(calls).toEqual(['capture']);
+  stop.dispose();
+  owner.dispose();
+});
+
+it('validates the field against retained keys again after replacing a collection', () => {
+  let inspections = 0;
+  const a = new Proxy(
+    { id: 1, code: 1 },
+    {
+      getOwnPropertyDescriptor(target, key) {
+        if (key === 'code') inspections++;
+        return Reflect.getOwnPropertyDescriptor(target, key);
+      },
+    },
+  );
+  const b = { id: 2, code: 2 };
+  const c = { id: 3, code: 3 };
+  const initial = { rows: entities([a, b, c]), selected: 1 };
+  const owner = modelOwner(initial);
+  const host = document.createElement('div');
+  const stop = dom.mount(
+    host,
+    compiledView<typeof initial>(
+      'm => list(m.rows, r => <b>{r.code === m.selected ? "*" : "-"}</b>)',
+    ),
+    owner.source,
+  );
+  owner.patch({ selected: 2 });
+  // The field matched every key. Subsequent selections bypass unrelated rows.
+  inspections = 0;
+  owner.patch({ selected: 3 });
+  expect(inspections).toBe(0);
+  expect(host.textContent).toBe('--*');
+  owner.patch({ rows: entities([a, b, { ...c, code: 1 }]) });
+  owner.patch({ selected: 1 });
+  expect(host.textContent).toBe('*-*');
+  owner.patch({ selected: 0 });
+  expect(host.textContent).toBe('---');
+  stop.dispose();
+  owner.dispose();
+});
+
+it('limits selection updates by field, including duplicate values and changed list identities', () => {
+  const rendered: string[] = [];
+  const a = { id: 'a', group: 'a' },
+    b = { id: 'b', group: 'b' },
+    c = { id: 'c', group: 'c' };
+  const initial = { rows: [a, b, c], selected: 'a', record: (id: string) => rendered.push(id) };
+  const owner = modelOwner(initial);
+  const host = document.createElement('div');
+  const stop = dom.mount(
+    host,
+    compiledView<typeof initial>(`m => {
+     const record=m.record;
+     return list(m.rows, r => r.id, (r,i) => {
+       record(r.id);
+       return <b>{i}{r.id}{r.group !== m.selected ? '-' : '+'}</b>
+     })
+  }`),
+    owner.source,
+  );
+  rendered.length = 0;
+  owner.patch({ selected: 'b' });
+  expect(rendered).toEqual(['a', 'b']);
+  const other = { id: 'c', group: 'a' };
+  owner.patch({ rows: [a, b, other], selected: 'a' });
+  expect(host.textContent).toBe('0a+1b-2c+');
+  owner.patch({ rows: [other, b, a], selected: 'b' });
+  expect(host.textContent).toBe('0c-1b+2a-');
+  owner.patch({ selected: 'a' });
+  expect(host.textContent).toBe('0c+1b-2a+');
+  stop.dispose();
+  owner.dispose();
+});
+
+it('does not read guarded accessors while checking selection changes', () => {
+  let reads = 0;
+  const initial = {
+    rows: [
+      {
+        id: 1,
+        hidden: true,
+        get group() {
+          reads++;
+          return 0;
+        },
+      },
+    ],
+    selected: 0,
+  };
+  const owner = modelOwner(initial);
+  const host = document.createElement('div');
+  const stop = dom.mount(
+    host,
+    compiledView<typeof initial>(
+      'm => list(m.rows, r=>r.id, r=><b>{r.hidden ? "hidden" : r.group === m.selected}</b>)',
+    ),
+    owner.source,
+  );
+  owner.patch({ selected: 1 });
+  expect(host.textContent).toBe('hidden');
+  expect(reads).toBe(0);
+  stop.dispose();
+  owner.dispose();
+});
+
+it('refreshes handlers that use the selected value outside a comparison', () => {
+  const calls: number[] = [];
+  const initial = {
+    rows: [{ id: 1 }, { id: 2 }, { id: 3 }],
+    selected: 1,
+    pick: (value: number) => calls.push(value),
+  };
+  const owner = modelOwner(initial);
+  const host = document.createElement('div');
+  const stop = dom.mount(
+    host,
+    compiledView<typeof initial>(
+      'm => {const pick=m.pick;return list(m.rows,r=>r.id,r=><button onClick={()=>pick(m.selected)}>{r.id === m.selected ? "yes":"no"}</button>)}',
+    ),
+    owner.source,
+  );
+  owner.patch({ selected: 2 });
+  host.querySelectorAll('button')[2]!.click();
+  expect(calls).toEqual([2]);
+  stop.dispose();
+  owner.dispose();
+});
+
+it('skips unchanged observed regions and follows new captures, sources and sites', () => {
+  const a = modelOwner({ label: 'a' });
+  const b = modelOwner({ label: 'a' });
+  const seen: string[] = [];
+  const owner = modelOwner({
+    source: a.source,
+    tick: 0,
+    prefix: 'old',
+    flip: false,
+    record: (label: string) => {
+      seen.push(label);
+      return label;
+    },
+  });
+  const host = document.createElement('div');
+  const stop = dom.mount(
+    host,
+    compiledView<ReturnType<typeof owner.read>>(
+      `({source, prefix, flip, record}) => flip
+      ? observe(source, s => <i onClick={() => record(prefix)}>{record(s.label)}</i>)
+      : observe(source, s => <button onClick={() => record(prefix)}>{record(s.label)}</button>)`,
+    ),
+    owner.source,
+  );
+  const first = host.querySelector('button')!;
+  owner.patch({ tick: 1 });
+  expect(seen).toEqual(['a']);
+  owner.patch({ prefix: 'new' });
+  first.click();
+  expect(seen).toEqual(['a', 'a', 'new']);
+  owner.patch({ source: b.source });
+  a.patch({ label: 'stale' });
+  expect(seen).toEqual(['a', 'a', 'new', 'a']);
+  b.patch({ label: 'b' });
+  expect(host.querySelector('button')).toBe(first);
+  owner.patch({ flip: true });
+  expect(host.querySelector('i')?.textContent).toBe('b');
+  stop.dispose();
+  b.patch({ label: 'disposed' });
+  expect(seen).toEqual(['a', 'a', 'new', 'a', 'b', 'b']);
+  owner.dispose();
+  a.dispose();
+  b.dispose();
+});
+
+it('inserts contiguous new rows once and preserves focused survivors across mixed edits', () => {
+  const owner = modelOwner({ rows: [2, 5, 6] });
+  const host = document.createElement('div');
+  document.body.append(host);
+  const stop = dom.mount(
+    host,
+    compiledView<{ rows: number[] }>(
+      'm => <main>{list(m.rows, n => n, (n, index) => <button>{n}/{index}</button>)}</main>',
+    ),
+    owner.source,
+  );
+  const parent = host.querySelector('main')!;
+  const focused = parent.querySelectorAll('button')[1]!;
+  focused.focus();
+  const observer = new MutationObserver(() => {});
+  observer.observe(parent, { childList: true });
+  owner.patch({ rows: [2, 3, 4, 5, 6] });
+  expect(observer.takeRecords().flatMap((record) => Array.from(record.removedNodes))).toEqual([]);
+  expect(parent.textContent).toBe('2/03/14/25/36/4');
+  owner.patch({ rows: [1, 2, 3, 4, 5] });
+  expect(parent.textContent).toBe('1/02/13/24/35/4');
+  owner.patch({ rows: [0, 1, 7, 2, 5, 9] });
+  expect(parent.textContent).toBe('0/01/17/22/35/49/5');
+  owner.patch({ rows: [5, 9, 3, 7, 4] });
+  expect(parent.textContent).toBe('5/09/13/27/34/4');
+  expect(document.activeElement).toBe(focused);
+  observer.disconnect();
+  stop.dispose();
+  host.remove();
+  owner.dispose();
+});
+
+it('does not shadow event properties on unrelated targets and handles redispatch', () => {
+  const host = document.createElement('div');
+  const calls: EventTarget[] = [];
+  const stop = dom.mount(
+    host,
+    compiledView<{ track: (target: EventTarget) => void }>(
+      'm => <main><button onMouseMove={e=>m.track(e.currentTarget)}/><span/></main>',
+    ),
+    {
+      track: (target) => {
+        calls.push(target);
+      },
+    },
+  );
+  const event = new MouseEvent('mousemove', { bubbles: true });
+  Object.defineProperty(
+    event,
+    'eventPhase',
+    Object.getOwnPropertyDescriptor(Event.prototype, 'eventPhase')!,
+  );
+  host.querySelector('span')!.dispatchEvent(event);
+  expect(Object.hasOwn(event, 'eventPhase')).toBe(true);
+  expect(calls).toEqual([]);
+  const button = host.querySelector('button')!;
+  button.dispatchEvent(event);
+  button.dispatchEvent(event);
+  expect(calls).toEqual([button, button]);
+  stop.dispose();
+});
+
+it('resamples opaque methods inside a region when its parent is refreshed', () => {
+  const local = modelOwner({ key: 'name' });
+  let value = 'old';
+  const owner = modelOwner({
+    source: local.source,
+    tick: 0,
+    store: { get: (key: string) => key + value },
+  });
+  const host = document.createElement('div');
+  const stop = dom.mount(
+    host,
+    compiledView<ReturnType<typeof owner.read>>(
+      '({source,store})=>observe(source, s=><i>{store.get(s.key)}</i>)',
+    ),
+    owner.source,
+  );
+  expect(host.textContent).toBe('nameold');
+  value = 'new';
+  owner.patch({ tick: 1 });
+  expect(host.textContent).toBe('namenew');
+  stop.dispose();
+  owner.dispose();
+  local.dispose();
+});
+
+it('compares scalar rows by value for independent cursors, duplicates and reordered items', () => {
+  const calls: number[] = [];
+  const initial = {
+    rows: [1, 2, 2, 3, 4],
+    selected: 1,
+    before: 2,
+    record: (n: number) => calls.push(n),
+  };
+  const host = document.createElement('div');
+  const owner = modelOwner(initial);
+  const stop = dom.mount(
+    host,
+    compiledView<typeof initial>(`m => {
+    const record = m.record;
+    return list(m.rows, (n,i) => {
+      record(n);
+      return <b>{i}{m.selected === n ? 's' : '-'}{n !== m.before ? '-' : 'b'}</b>
+    })
+  }`),
+    owner.source,
+  );
+  calls.length = 0;
+  owner.patch({ before: 3 });
+  expect(calls).toEqual([2, 2, 3]);
+  expect(host.textContent).toBe('0s-1--2--3-b4--');
+  calls.length = 0;
+  owner.patch({ selected: 4 });
+  expect(calls).toEqual([1, 4]);
+  owner.patch({ rows: [4, 3, 1, 2], before: 2, selected: 1 });
+  expect(host.textContent).toBe('0--1--2s-3-b');
+  owner.patch({ rows: [4, 3, 1, 2], before: 4 });
+  expect(host.textContent).toBe('0-b1--2s-3--');
+  stop.dispose();
+  owner.dispose();
+});
+
+it('does not confuse scalar values with custom keys or skip other captures', () => {
+  const initial = { rows: [10, 20, 30], active: 10, label: 'a' };
+  const host = document.createElement('div');
+  const owner = modelOwner(initial);
+  const stop = dom.mount(
+    host,
+    compiledView<typeof initial>(`m =>
+    list(m.rows, n => n / 10, n => <button title={m.label}>{n===m.active ? 'x' : '-'}</button>)
+  `),
+    owner.source,
+  );
+  owner.patch({ active: 30 });
+  expect(host.textContent).toBe('--x');
+  owner.patch({ active: 20, label: 'b' });
+  expect(host.textContent).toBe('-x-');
+  expect([...host.querySelectorAll('button')].map((b) => b.title)).toEqual(['b', 'b', 'b']);
   stop.dispose();
   owner.dispose();
 });

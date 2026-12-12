@@ -267,7 +267,7 @@ export function createProgram<Model, Message>(options: {
   const stopped = new Set<() => void>();
   const busy = () => live.size || running.size || draining || subscriptions?.busy();
   const notifyStopped = () => {
-    if (busy()) return;
+    if (!stopped.size || busy()) return;
     const completed = [...stopped];
     stopped.clear();
     for (const done of completed) done();
@@ -444,17 +444,20 @@ export function createProgram<Model, Message>(options: {
         const transition = options.update(current as Model, message);
         const next = protectSnapshot(transition.model) as Model;
         const sync = subscriptions?.prepare(options.subscriptions!(next).items);
-        for (const key of transition.cancel ?? []) cancel(key);
+        const cancellations = transition.cancel;
+        if (cancellations) for (const key of cancellations) cancel(key);
         if (!Object.is(current, next)) {
           current = next;
           for (const listener of listeners) listener(current as Model);
         }
         inspect?.({ type: 'message', previous, message, model: current });
         sync?.();
+        const commands = transition.commands;
+        if (!commands) continue;
         const starts: Array<() => void> = [];
         // Admit the entire transition before launching Effects, so a later replacement can
         // supersede earlier work in the same transaction without executing it.
-        for (const original of transition.commands ?? []) {
+        for (const original of commands) {
           const command = { ...original, key: copyKey(original.key) };
           if (disposed) {
             discard(command, 'Disposed');

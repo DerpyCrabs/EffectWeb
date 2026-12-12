@@ -1259,6 +1259,19 @@ impl<'a> Analyzer<'a, '_> {
             {
                 Value::new(Kind::Compiled)
             }
+            // Caching does not make the calculation pure. Follow the wrapped function
+            // with the actual arguments at each render call, including through aliases.
+            Kind::Import(ref module, ref path)
+                if self
+                    .options
+                    .import_source
+                    .as_deref()
+                    .is_some_and(|root| module.strip_prefix(root) == Some("/advanced"))
+                    && path.as_slice() == ["memoProjection"]
+                    && arguments.len() == 1 =>
+            {
+                arguments[0].clone()
+            }
             // Framework view factories return compiled views, which render safely.
             Kind::Import(ref module, ref path)
                 if self.framework(module)

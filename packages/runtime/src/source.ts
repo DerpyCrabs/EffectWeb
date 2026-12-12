@@ -8,6 +8,29 @@ export interface Source<A> {
   readonly subscribe: (listener: (value: A) => void) => () => void;
 }
 
+/**
+ * Reuse a pure synchronous projection of immutable inputs across renders. Define it
+ * once outside the view. Each live input object owns only its latest arguments and
+ * result. Pass every changing value explicitly and treat the result as immutable.
+ */
+export function memoProjection<Input extends object, Args extends readonly unknown[], Output>(
+  project: (input: Input, ...args: Args) => Output,
+): (input: Input, ...args: Args) => Output {
+  const cache = new WeakMap<Input, { args: Args; result: Output }>();
+  return (input, ...args) => {
+    const previous = cache.get(input);
+    if (
+      previous &&
+      previous.args.length === args.length &&
+      args.every((value, i) => Object.is(value, previous.args[i]))
+    )
+      return previous.result;
+    const result = protectSnapshot(project(input, ...args));
+    cache.set(input, { args, result });
+    return result;
+  };
+}
+
 interface MappedRead {
   readonly root: Source<unknown>;
   readonly parent: MappedRead | undefined;
@@ -74,27 +97,29 @@ export function mapSource<A, B>(
   let initialized = false;
   let previousInput: A;
   let current: B;
+  // A read can advance the projection before a publication, or between two subscriptions.
+  let synchronized = false;
+  const projectInput = (input: A) => {
+    const next = protectSnapshot(project(input)) as B;
+    if (!initialized || !equals(current, next)) {
+      synchronized = false;
+      current = next;
+    } else if (profiling) profileUnchanged();
+  };
   const select = (input: A): B => {
     if (initialized && Object.is(previousInput, input)) return current;
     read.initialized = false;
     // A parent may observe other inputs before a producer reuses a snapshot, including
     // through a wrapper's independent publications. Preserve its comparator history.
     read.lineage.generation = {};
-    if (profiling) {
+    if (profiling)
       profileCall(
         project,
         'projection',
         initialized ? 'input identity changed' : 'initial read',
-        () => {
-          const next = protectSnapshot(project(input)) as B;
-          if (!initialized || !equals(current, next)) current = next;
-          else profileUnchanged();
-        },
+        () => projectInput(input),
       );
-    } else {
-      const next = protectSnapshot(project(input)) as B;
-      if (!initialized || !equals(current, next)) current = next;
-    }
+    else projectInput(input);
     previousInput = input;
     initialized = true;
     return current;
@@ -111,17 +136,22 @@ export function mapSource<A, B>(
     value: undefined,
   };
   const model = parent ? () => readMapped(read) as B : () => select(source.model());
-  const observers = new Set<{ listener: (value: B) => void; previous: B }>();
+  type Observer = { listener: (value: B) => void; previous: B; active: boolean };
+  const observers = new Set<Observer>();
+  let snapshot: Observer[] | undefined;
   let stop: (() => void) | undefined;
   let connecting = false;
   let revision = 0;
   const publish = (value: A) => {
     const next = select(value);
     const version = ++revision;
-    // oxlint-disable-next-line unicorn/no-useless-spread -- Reentrant subscriptions start with the next publication.
-    for (const observer of [...observers]) {
+    if (synchronized) return;
+    // Reuse the publication snapshot until membership changes. Reentrant additions
+    // wait for the next publication, but removal takes effect immediately.
+    const before = (snapshot ??= [...observers]);
+    for (const observer of before) {
       if (version !== revision) break;
-      if (!observers.has(observer) || Object.is(observer.previous, next)) continue;
+      if (!observer.active || Object.is(observer.previous, next)) continue;
       observer.previous = next;
       try {
         observer.listener(next);
@@ -129,17 +159,24 @@ export function mapSource<A, B>(
         reportSafely(reportError, error);
       }
     }
+    // A listener can join mid-dispatch with a different snapshot, or publish recursively.
+    if (revision === version && before === snapshot && Object.is(next, current))
+      synchronized = true;
   };
   const result: Source<B> = {
     model,
     subscribe(listener) {
-      const observer = { listener, previous: model() };
+      const observer = { listener, previous: model(), active: true };
+      snapshot = undefined;
+      if (!observers.size) synchronized = true;
       observers.add(observer);
       if (!stop && !connecting) {
         connecting = true;
         try {
           stop = source.subscribe(publish);
         } catch (error) {
+          snapshot = undefined;
+          observer.active = false;
           observers.delete(observer);
           throw error;
         } finally {
@@ -153,7 +190,10 @@ export function mapSource<A, B>(
         }
       }
       return () => {
-        if (!observers.delete(observer) || observers.size !== 0) return;
+        if (!observers.delete(observer)) return;
+        snapshot = undefined;
+        observer.active = false;
+        if (observers.size) return;
         const release = stop;
         stop = undefined;
         release?.();

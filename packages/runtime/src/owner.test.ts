@@ -208,3 +208,32 @@ it('owns plain cleanup functions and runs them on dispose', () => {
   owner.own(late);
   expect(late).toHaveBeenCalledOnce();
 });
+
+it('skips unchanged patches without losing commands or queued writes', async () => {
+  const owner = modelOwner({ count: 0 });
+  const first = owner.read();
+  const published: number[] = [];
+  owner.source.subscribe(({ count }) => {
+    published.push(count);
+    if (published.length === 1) {
+      owner.patch({ count: 2 });
+      owner.patch({ count: 2 });
+      owner.patch({ count: 1 });
+    }
+  });
+  owner.patch({ count: 0 });
+  expect(owner.read()).toBe(first);
+  let ran = false;
+  owner.run(
+    commandWork,
+    Effect.sync(() => {
+      ran = true;
+      owner.patch({ count: 1 });
+    }),
+    'drop',
+  );
+  await Effect.runPromise(owner.awaitIdle());
+  expect(ran).toBe(true);
+  expect(published).toEqual([1, 2, 1]);
+  owner.dispose();
+});
