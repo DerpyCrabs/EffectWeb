@@ -599,6 +599,7 @@ export const ComboboxCollection = view<{
   observe(combobox.inputSource, (state) =>
     list(
       state.filteredItems.slice(start, end),
+      // oxlint-disable-next-line effectweb/render-safety -- The handle owns stable item keys independently of registered DOM IDs.
       (item) => itemIdentities.get(combobox)?.(item) ?? combobox.itemId(item),
       (item, index) =>
         renderItem ? (
@@ -620,6 +621,7 @@ export const ComboboxClear = view<Native<'button'> & { readonly combobox: Handle
       aria-label={props['aria-label'] ?? 'Clear selection'}
       onClick={(event) => {
         onClick?.(event);
+        // oxlint-disable-next-line effectweb/render-safety -- clear dispatches a controller action from the click handler.
         if (!event.defaultPrevented) combobox.clear();
       }}
     />

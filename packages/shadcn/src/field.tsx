@@ -1,6 +1,7 @@
 import { FieldLayout, FieldsetLayout, FieldsetLegend } from '@effectweb/base-ui';
 import { list, view, type JSX } from 'effectweb';
-import { cn, cva, type VariantProps } from './cn.js';
+import { cn } from './cn.js';
+import { cva, type VariantProps } from 'class-variance-authority';
 import { labelClass } from './label.js';
 import { Separator } from './separator.js';
 import type { Native, Styled } from './types.js';

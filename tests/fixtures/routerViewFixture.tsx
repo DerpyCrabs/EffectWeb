@@ -39,6 +39,7 @@ export async function mountRoutes(parent: HTMLElement, initial = '/') {
       <p class="home">home {label}</p>
     )),
   });
+  const missingFile = Object.freeze(notFound());
   const file = createRoute({
     getParentRoute: () => root,
     path: 'files/$name',
@@ -63,6 +64,7 @@ export async function mountRoutes(parent: HTMLElement, initial = '/') {
         typeof params.name !== 'string'
       )
         throw new Error('Expected the file route name parameter');
+      if (params.name === 'missing-view') throw missingFile;
       return (
         <p class="file">
           {params.name}:{(match.loaderData as { size: number }).size}

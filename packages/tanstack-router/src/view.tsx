@@ -312,7 +312,6 @@ function routeBoundary(scope: RouteScope): View<MountProps, never> {
     fallback: view(({ model: { match: _match, location: _location, ...model }, error }) => {
       if (isNotFound(error)) {
         const notFound = error as NotFoundError;
-        notFound.routeId ??= route.id as never;
         // A not-found for another route, or without a handler here, continues to the parent.
         if (!NotFoundView || (notFound.routeId && notFound.routeId !== route.id)) {
           if (route.isRoot && !NotFoundView) return <DefaultNotFound />;
@@ -322,7 +321,7 @@ function routeBoundary(scope: RouteScope): View<MountProps, never> {
           <NotFoundView
             {...model}
             data={notFound.data as unknown}
-            routeId={notFound.routeId as never}
+            routeId={(notFound.routeId ?? route.id) as never}
             isNotFound
           />
         );

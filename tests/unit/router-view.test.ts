@@ -29,6 +29,22 @@ it('renders the matched tree through outlets, passing layout props down', async 
   }
 });
 
+it('lets the parent render a frozen not-found error from a child view', async () => {
+  const { mountRoutes } = await import('../fixtures/routerViewFixture');
+  const parent = document.createElement('div');
+  document.body.append(parent);
+  const app = await mountRoutes(parent);
+  try {
+    await app.router.navigate({ to: '/files/$name', params: { name: 'missing-view' } });
+    await flush();
+    await flush();
+    expect(text(parent, '.missing')).toBe('missing');
+    expect(parent.querySelector('.error')).toBeNull();
+  } finally {
+    app.dispose();
+  }
+});
+
 it('shows pending, error and not-found views and recovers through reset and navigation', async () => {
   const { mountRoutes } = await import('../fixtures/routerViewFixture');
   const parent = document.createElement('div');

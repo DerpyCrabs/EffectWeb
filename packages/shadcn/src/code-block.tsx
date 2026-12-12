@@ -1,6 +1,7 @@
 import { controllerView, list, modelOwner, sequence, view } from 'effectweb';
 import type { Native, Styled } from './types.js';
-import { cn, cva, type VariantProps } from './cn.js';
+import { cn } from './cn.js';
+import { cva, type VariantProps } from 'class-variance-authority';
 import { Button } from './button.js';
 import { controlStyle } from '@effectweb/base-ui/control-style';
 

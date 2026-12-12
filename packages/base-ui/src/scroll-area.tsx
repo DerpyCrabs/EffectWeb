@@ -289,6 +289,7 @@ function startBar(element: HTMLElement, event: PointerEvent, { scrollArea, orien
       orientation,
       ((reversed ? length - coordinate : coordinate) - thumb / 2) * ratio,
     );
+  // oxlint-disable-next-line effectweb/render-safety -- Pointer capture lives on the controller, outside the render snapshot.
   scrollArea.drags.set(element, {
     pointer: event.pointerId,
     start: point,
@@ -363,6 +364,7 @@ export const ScrollAreaScrollbar = view<AxisProps>(
           onLostPointerCapture={(event) => {
             onLostPointerCapture?.(event);
             if (event.defaultPrevented) return;
+            // oxlint-disable-next-line effectweb/render-safety -- Release the controller’s pointer capture record on the DOM event.
             scrollArea.drags.delete(event.currentTarget);
             scrollArea.hold('drag', false);
           }}

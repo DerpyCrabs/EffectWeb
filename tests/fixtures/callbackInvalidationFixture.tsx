@@ -9,6 +9,7 @@ type Model = {
 type Pattern = 'named' | 'inline' | 'snapshot' | 'broad' | 'selected';
 const position = (model: Model, id: number) => model.windows.find((row) => row.id === id)!.x;
 const countRow = (counter: { rows: number }) => {
+  // oxlint-disable-next-line effectweb/render-safety -- The fixture counts render evaluations to detect extra work.
   counter.rows++;
 };
 
@@ -17,6 +18,7 @@ export function callbackWork(pattern: Pattern, count: number, updates: number) {
   const counters = { rows: 0, children: 0, projections: 0 };
   const picked: string[] = [];
   const Getter = view<{ x: () => number; active: boolean; pick: () => void }>((props) => {
+    // oxlint-disable-next-line effectweb/render-safety -- The fixture counts render evaluations to detect extra work.
     counters.children++;
     return (
       <button data-active={props.active} onClick={props.pick}>
@@ -25,6 +27,7 @@ export function callbackWork(pattern: Pattern, count: number, updates: number) {
     );
   });
   const Snapshot = view<{ x: number; active: boolean; pick: () => void }>((props) => {
+    // oxlint-disable-next-line effectweb/render-safety -- The fixture counts render evaluations to detect extra work.
     counters.children++;
     return (
       <button data-active={props.active} onClick={props.pick}>

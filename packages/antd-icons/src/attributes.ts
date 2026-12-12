@@ -1,3 +1,4 @@
+import { memoProjection } from 'effectweb/advanced';
 import { view, type JSX, type View } from 'effectweb';
 // oxlint-disable-next-line no-restricted-imports -- Icon modules are generated output; they build markup like compiled JSX.
 import { markup } from 'effectweb/dom';
@@ -52,26 +53,22 @@ export interface IconNode {
   readonly attrs: Readonly<Record<string, string | number>>;
   readonly children?: readonly IconNode[];
 }
-const factories = new Map<string, ReturnType<typeof markup>>();
-const factory = (tag: string) => {
-  let render = factories.get(tag);
-  if (!render) factories.set(tag, (render = markup(tag)));
-  return render;
-};
+const svg = markup('svg');
+const title = markup('title');
 const shape = (node: IconNode): JSX.Element =>
-  factory(node.tag)(node.attrs, ...(node.children ?? []).map(shape));
+  markup(node.tag)(node.attrs, ...(node.children ?? []).map(shape));
+const shapes = memoProjection((nodes: readonly IconNode[]) => nodes.map(shape));
 /** Define an icon view from Ant Design geometry; the shapes are built once and shared. */
 export function antDesignIcon(
   name: string,
   viewBox: string,
   nodes: readonly IconNode[],
 ): AntDesignIcon {
-  let geometry: JSX.Element[] | undefined;
   return view((props) =>
-    factory('svg')(
+    svg(
       iconAttributes(props, name, viewBox),
-      props.title ? factory('title')(null, props.title) : null,
-      ...(geometry ??= nodes.map(shape)),
+      props.title ? title(null, props.title) : null,
+      ...shapes(nodes),
       props.children,
     ),
   );

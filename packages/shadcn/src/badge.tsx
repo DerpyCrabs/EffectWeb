@@ -1,5 +1,6 @@
 import { view } from 'effectweb';
-import { cn, cva, type VariantProps } from './cn.js';
+import { cn } from './cn.js';
+import { cva, type VariantProps } from 'class-variance-authority';
 import type { Native, Styled } from './types.js';
 
 /** Classes for badge variants, including secondary, outline and destructive. */

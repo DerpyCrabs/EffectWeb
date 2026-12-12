@@ -21,6 +21,7 @@ export async function mountScopedRendering(parent: HTMLElement) {
   type Message = { readonly type: 'select'; readonly id: number };
   type Props = { readonly row: Row; readonly selected: boolean; readonly send: Send<Message> };
   const RowView = view<Props>((props) => {
+    // oxlint-disable-next-line effectweb/render-safety -- The fixture counts render evaluations to detect extra work.
     evaluations++;
     return (
       <button

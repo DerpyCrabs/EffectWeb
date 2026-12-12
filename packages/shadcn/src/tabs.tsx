@@ -3,7 +3,8 @@ import { TabsList as BaseList, TabsTab, TabsPanel } from '@effectweb/base-ui';
 import { primitiveAdapter } from './adapter.js';
 import { nextIndex } from '@effectweb/base-ui';
 import { controllerView, list, view, type JSX } from 'effectweb';
-import { cn, cva, type VariantProps } from './cn.js';
+import { cn } from './cn.js';
+import { cva, type VariantProps } from 'class-variance-authority';
 
 export interface TabItem {
   readonly value: string;

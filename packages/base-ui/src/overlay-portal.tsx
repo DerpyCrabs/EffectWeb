@@ -1,4 +1,4 @@
-import { modelOwner, observe, Portal, view, type JSX } from 'effectweb';
+import { component, modelOwner, observe, Portal, view, type JSX } from 'effectweb';
 import type { OverlayHandle } from './overlay.js';
 
 const mountedOverlays = new WeakMap<OverlayHandle, ReturnType<typeof createMountState>>();
@@ -29,9 +29,14 @@ export interface OverlayPortalProps {
   readonly container?: Element | undefined;
 }
 /** Shared implementation of the adapter's family Portal parts. */
-export const OverlayPortal = view<OverlayPortalProps>(
-  ({ handle, children, keepMounted, container }) =>
-    observe(mountState(handle).source, ({ mounted }) =>
+export const OverlayPortal = component(
+  {
+    identity: (props: OverlayPortalProps) => props.handle,
+    init: (props: OverlayPortalProps) => ({ visibility: mountState(props.handle).source }),
+  },
+  view(({ visibility, props: { children, keepMounted, container } }) =>
+    observe(visibility, ({ mounted }) =>
       mounted || keepMounted ? <Portal mount={container}>{children}</Portal> : null,
     ),
+  ),
 );

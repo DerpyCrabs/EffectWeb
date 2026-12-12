@@ -1,3 +1,5 @@
+import { antipattern, correctness } from '@effect/tsgo/oxlint-presets';
+import { effectwebLint } from './packages/compiler/src/preset';
 import { defineConfig } from 'vite-plus';
 import tailwindcss from '@tailwindcss/vite';
 import { readFileSync } from 'node:fs';
@@ -67,10 +69,11 @@ export default defineConfig({
     include: ['packages/*/src/**/*.test.{ts,tsx}', 'tests/unit/**/*.test.{ts,tsx}'],
   },
   lint: {
+    extends: [correctness, antipattern],
     ignorePatterns: ['**/dist/**', '**/target/**', 'artifacts/**', 'vendor/**', 'website/**'],
     plugins: ['typescript', 'unicorn', 'oxc', 'effecttsgo'],
     jsPlugins: ['./packages/compiler/dist/oxlint.js'],
-    options: { typeAware: true, typeCheck: true, reportUnusedDisableDirectives: 'error' },
+    options: { ...effectwebLint.options, typeAware: true, typeCheck: true },
     rules: {
       'effecttsgo/missing-effect-context': 'error',
       'effecttsgo/missing-effect-error': 'error',
@@ -92,34 +95,15 @@ export default defineConfig({
           minimumDescriptionLength: 10,
         },
       ],
-      'no-restricted-imports': [
-        'error',
-        {
-          paths: [
-            {
-              name: 'effectweb/dom',
-              message:
-                'Compiler implementation API. Use view, domMount, mountView, and owned application APIs.',
-            },
-            {
-              name: 'effectweb/jsx-runtime',
-              message: 'JSX compiler implementation API; authored modules use effectweb.',
-            },
-            {
-              name: 'effectweb/jsx-dev-runtime',
-              message: 'JSX compiler implementation API; authored modules use effectweb.',
-            },
-          ],
-        },
-      ],
-      // @effect/tsgo 0.47.1 stability rules panic on aliased symbols in this workspace.
+      ...effectwebLint.rules,
+      'effecttsgo/global-error-in-effect-catch': 'off',
+      'effecttsgo/global-error-in-effect-failure': 'off',
+      'effecttsgo/unknown-in-effect-catch': 'off',
+      'effecttsgo/lazy-effect': 'off',
       'effecttsgo/experimental-api-usage': 'off',
       'effecttsgo/unstable-api-usage': 'off',
       'effecttsgo/any-unknown-in-error-context': 'off',
       'effecttsgo/floating-effect': 'error',
-      'effectweb/valid-view': 'error',
-      'effectweb/identity': 'error',
-      'effectweb/no-hook-names': 'error',
     },
     overrides: [
       {
@@ -135,7 +119,11 @@ export default defineConfig({
       },
       {
         files: ['packages/runtime/src/**'],
-        rules: { 'effectweb/valid-view': ['error', { importSource: './index.js' }] },
+        rules: {
+          'effectweb/valid-view': ['error', { importSource: './index.js' }],
+          'effectweb/identity': ['error', { importSource: './index.js' }],
+          'effectweb/render-safety': ['error', { importSource: './index.js' }],
+        },
       },
       {
         files: ['**/*.ts', '**/*.tsx', '**/*.mts', '**/*.cts'],

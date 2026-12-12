@@ -2,7 +2,8 @@ import { createToggle } from '@effectweb/base-ui';
 import { Toggle as BaseToggle } from '@effectweb/base-ui';
 import { primitiveAdapter } from './adapter.js';
 import { controllerView, view } from 'effectweb';
-import { cn, cva, type VariantProps } from './cn.js';
+import { cn } from './cn.js';
+import { cva, type VariantProps } from 'class-variance-authority';
 import type { Native, Styled } from './types.js';
 
 /** Classes for toggle sizes and default or outline variants. */

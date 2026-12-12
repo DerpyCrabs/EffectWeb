@@ -1,3 +1,4 @@
+import { memoProjection } from 'effectweb/advanced';
 import { view, type JSX, type View } from 'effectweb';
 // oxlint-disable-next-line no-restricted-imports -- Icon modules are generated output; they build markup like compiled JSX.
 import { markup } from 'effectweb/dom';
@@ -48,20 +49,22 @@ export type IconNode = readonly [
   attributes: Readonly<Record<string, string | number>>,
   children?: readonly IconNode[],
 ];
-const factories = new Map<string, ReturnType<typeof markup>>();
-const factory = (tag: string) => {
-  let render = factories.get(tag);
-  if (!render) factories.set(tag, (render = markup(tag)));
-  return render;
-};
+const svg = markup('svg');
+const title = markup('title');
 const shape = ([tag, attributes, children]: IconNode, absolute: boolean): JSX.Element => {
   // Raw Lucide geometry carries reconciliation keys; only SVG attributes belong on a DOM host.
   const { key: _key, ...svgAttributes } = attributes;
-  return factory(tag)(
+  return markup(tag)(
     absolute ? { 'vector-effect': 'non-scaling-stroke', ...svgAttributes } : svgAttributes,
     ...(children ?? []).map((child) => shape(child, absolute)),
   );
 };
+const normalShapes = memoProjection((nodes: readonly IconNode[]) =>
+  nodes.map((node) => shape(node, false)),
+);
+const absoluteShapes = memoProjection((nodes: readonly IconNode[]) =>
+  nodes.map((node) => shape(node, true)),
+);
 /**
  * Define an icon view from Lucide geometry. The shapes never change, so their markup is built
  * once per stroke mode and shared by every mounted instance.
@@ -72,14 +75,11 @@ export function lucideIcon(
   height: number,
   nodes: readonly IconNode[],
 ): LucideIcon {
-  const geometry: [JSX.Element[]?, JSX.Element[]?] = [];
-  const shapes = (absolute: boolean) =>
-    (geometry[absolute ? 1 : 0] ??= nodes.map((node) => shape(node, absolute)));
   return view((props) =>
-    factory('svg')(
+    svg(
       iconAttributes(props, names, width, height),
-      props.title ? factory('title')(null, props.title) : null,
-      ...shapes(Boolean(props.absoluteStrokeWidth)),
+      props.title ? title(null, props.title) : null,
+      ...(props.absoluteStrokeWidth ? absoluteShapes(nodes) : normalShapes(nodes)),
       props.children,
     ),
   );

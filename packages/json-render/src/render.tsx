@@ -183,6 +183,7 @@ function renderElement(
           )
         : null;
   } else children = renderChildren(element.children ?? [], context);
+  // oxlint-disable-next-line effectweb/render-safety -- The catalog supplies the renderer for this element type.
   const rendered = component({
     key,
     element,

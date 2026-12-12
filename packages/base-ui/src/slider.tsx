@@ -305,6 +305,7 @@ export const SliderThumb = view<
           )[event.key];
           if (delta !== undefined || event.key === 'Home' || event.key === 'End') {
             event.preventDefault();
+            // oxlint-disable-next-line effectweb/render-safety -- set dispatches the keyboard value to the slider controller.
             slider.set(
               index,
               event.key === 'Home'
