@@ -3,7 +3,9 @@ import * as Cause from 'effect/Cause';
 import * as Effect from 'effect/Effect';
 import type { View } from './dom.js';
 import { compiled, Scope as RenderScope, viewRegion } from './dom.js';
-import type { OwnedTransition, Program, Send, Transition } from './program.js';
+import type { Subscriptions } from './subscriptions.js';
+import * as Stream from 'effect/Stream';
+import type { OwnedTransition, Program, ProgramEvent, Send, Transition } from './program.js';
 import type { Source } from './source.js';
 import { createProgram, mapCommand } from './program.js';
 import { controllerSource, type ControllerActions, type RenderedModel } from './controller.js';
@@ -11,7 +13,7 @@ import type { ModelFields } from './owner.js';
 export type { ControllerModel } from './controller.js';
 import { reportSafely, type ReportError } from './errors.js';
 import type * as Context from 'effect/Context';
-import { defaultUiRuntime, uiRuntime, type UiRuntime } from './runtime.js';
+import { defaultUiRuntime, uiRuntime, provideStream, type UiRuntime } from './runtime.js';
 import {
   createModelOwner,
   ownedTask,
@@ -68,6 +70,10 @@ type FieldsMessage =
 export function component<Props, State extends object, Message, R = never>(
   definition: Identity<Props> & {
     readonly init: (props: Props) => OwnState<State>;
+    readonly subscriptions?: (
+      model: Placed<Props, Published<State>>,
+    ) => Subscriptions<NoInfer<Message>, R>;
+    readonly inspect?: (event: ProgramEvent<Placed<Props, Published<State>>, Message>) => void;
     // `State` comes from `init` alone: NoInfer keeps a wider `update` parameter type from widening it.
     readonly receive?: (
       model: Placed<Props, Published<State>>,
@@ -200,6 +206,8 @@ function fieldsComponent(
 function messageComponent<Props, Model extends { readonly props: Props }, Message, R>(
   definition: Identity<Props> & {
     readonly init: (props: Props) => Model;
+    readonly subscriptions?: (model: Model) => Subscriptions<Message, R>;
+    readonly inspect?: (event: ProgramEvent<Model, Message>) => void;
     readonly receive?: (model: Model, previous: Props) => Transition<Model, Message, R>;
     readonly update: (model: Model, message: Message) => Transition<Model, Message, R>;
     readonly context?: Context.Context<R>;
@@ -230,6 +238,28 @@ function messageComponent<Props, Model extends { readonly props: Props }, Messag
         initial: { ...definition.init(scope.value as Props), props: scope.value } as Model,
         onDefect: scope.report,
         runtime: ownerRuntime,
+        subscriptions: definition.subscriptions
+          ? (model) =>
+              definition.subscriptions!(model).mapStreams((stream) =>
+                Stream.map(provideStream(stream, runtime.context), (message): Envelope => ({
+                  type: 'Message',
+                  message,
+                })),
+              )
+          : undefined,
+        inspect: definition.inspect
+          ? (event: ProgramEvent<Model, Envelope>) => {
+              if (event.type !== 'message') return definition.inspect!(event);
+              if (event.message.type === 'Message')
+                definition.inspect!({ ...event, message: event.message.message });
+              else if (event.previous !== event.model)
+                definition.inspect!({
+                  type: 'props',
+                  previous: event.previous,
+                  model: event.model,
+                });
+            }
+          : undefined,
         update: (model, envelope) => {
           if (envelope.type === 'Message') return wrap(definition.update(model, envelope.message));
           if (Object.is(model.props, envelope.props)) return { model };

@@ -32,3 +32,28 @@ Development timings include instrumentation and snapshot protection; rerun produ
 With `dom: true`, counters wrap selected geometry/attribute/style/tree APIs in the current Window. They count calls, including no-op writes and nested implementation calls, not actual mutations, forced layouts, paint or GPU work. Text/property writes and other Windows are not a complete census. Calls outside a synchronous span are reported as unattributed. The profiler leaves a later third-party wrapper intact when stopping instead of overwriting it.
 
 The API is also available from `effectweb/profiling` for custom development harnesses. `startProfile`, `profileSnapshot`, and `stopProfile` return the same contract. Custom bundlers must define `__EFFECTWEB_PROFILE_ENABLED__` as `false` for production, as the Vite plugin does.
+
+## Inspect a program and travel through history
+
+For local development, wire an inspector to one program or message component. This is separate from the timing profiler. It retains references to models and messages in memory. Treat messages as immutable, use test data and keep sensitive values out of the recorded events.
+
+```ts check
+import { program } from 'effectweb';
+import { createInspector } from 'effectweb/profiling';
+
+export function debugCounter(panel: HTMLElement) {
+  const history = createInspector<number, 'increment'>({ limit: 100 });
+  const app = program({
+    initial: 0,
+    inspect: history.inspect,
+    update: (n, _message: 'increment') => ({ model: n + 1 }),
+  });
+  const detach = history.mount(panel);
+  app.send('increment');
+  return { app, history, detach };
+}
+```
+
+Pick a recorded event or use **Previous** and **Next** to review messages, changed top-level fields, command policies, subscription lifetimes and model snapshots. **Live** follows new events again. The application continues running. Moving the cursor only changes the preview, so past commands and DOM callbacks never run again.
+
+`history.entries()` returns the retained observations. Use `seek(id)`, `selected()` and `resume()` without a panel. The default limit is 200 events. If the selected event expires, the cursor moves to the oldest retained event. The panel abbreviates large values and skips accessors. `detach()` removes the panel, `history.clear()` releases recorded history, and the program's `close()` stops its work.

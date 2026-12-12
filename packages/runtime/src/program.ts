@@ -1,3 +1,4 @@
+import type { Subscriptions, SubscriptionPhase } from './subscriptions.js';
 import { protectSnapshot } from './snapshot.js';
 import { reportError, reportSafely } from './errors.js';
 import * as Cause from 'effect/Cause';
@@ -10,7 +11,7 @@ import type * as Scope from 'effect/Scope';
 import { KeyMap, equalKeys, copyKey } from './command-key.js';
 import type { ModelFields } from './owner.js';
 import * as Context from 'effect/Context';
-import type { UiRuntime } from './runtime.js';
+import { provideStream, type UiRuntime } from './runtime.js';
 
 export type Send<Message> = (message: Message) => void;
 /** queue retains FIFO requests; latest-queued retains only the newest pending request. */
@@ -101,6 +102,30 @@ export interface OwnedTransition<Model, Message> {
   readonly commands?: readonly OwnedCommand<Message>[];
   readonly cancel?: readonly RunKey[];
 }
+/** An opt-in observation of an immutable publication or a change in owned work. */
+export type ProgramEvent<Model, Message> = { readonly model: Model } & (
+  | { readonly type: 'initial' | 'closed' }
+  | { readonly type: 'message'; readonly message: Message; readonly previous: Model }
+  | { readonly type: 'props'; readonly previous: Model }
+  | { readonly type: 'subscription'; readonly key: RunKey; readonly phase: SubscriptionPhase }
+  | {
+      readonly type: 'command';
+      readonly key: RunKey;
+      readonly policy: RunPolicy;
+      readonly phase:
+        | 'started'
+        | 'queued'
+        | 'completed'
+        | 'failed'
+        | 'cancelled'
+        | 'disposed'
+        | 'dropped'
+        | 'superseded';
+    }
+);
+function phase<A extends string>(reason: A): Lowercase<A> {
+  return reason.toLowerCase() as Lowercase<A>;
+}
 export interface Program<Model, Message> {
   readonly model: () => Model;
   readonly send: Send<Message>;
@@ -134,6 +159,10 @@ export function program<State, Message, R = never>(
       model: ModelFields<NoInfer<State>>,
       message: Message,
     ) => Transition<ModelFields<NoInfer<State>>, Message, NoInfer<R>>;
+    subscriptions?: (
+      model: ModelFields<NoInfer<State>>,
+    ) => Subscriptions<NoInfer<Message>, NoInfer<R>>;
+    inspect?: (event: ProgramEvent<ModelFields<NoInfer<State>>, Message>) => void;
     onDefect?: (cause: unknown) => void;
   } & ([R] extends [never]
     ? { readonly context?: Context.Context<never> }
@@ -146,7 +175,12 @@ export function program<State, Message, R = never>(
   const provide = (command: Command<Message, R>) => provideCommand(command, context);
   return createProgram<Model, Message>({
     initial: options.initial as Model,
-    ...(options.onDefect ? { onDefect: options.onDefect } : {}),
+    inspect: options.inspect,
+    subscriptions: options.subscriptions
+      ? (model) =>
+          options.subscriptions!(model).mapStreams((stream) => provideStream(stream, context))
+      : undefined,
+    onDefect: options.onDefect,
     update: (model, message) => provideTransition(provide, options.update(model, message)),
   });
 }
@@ -158,14 +192,7 @@ function provideCommand<Message, R>(
 ): Command<Message> {
   if (command.effect)
     return { ...command, effect: Effect.provideContext(Effect.scoped(command.effect), context) };
-  return {
-    ...command,
-    stream: Stream.unwrap(
-      Effect.map(Effect.context<Scope.Scope>(), (scope) =>
-        command.stream!.pipe(Stream.provideContext(Context.merge(context, scope))),
-      ),
-    ),
-  } as Command<Message>;
+  return { ...command, stream: provideStream(command.stream!, context) } as Command<Message>;
 }
 
 /** Supply a transition's commands with services. */
@@ -183,8 +210,10 @@ function provideTransition<Model, Message, R>(
 /** The program scheduler. `runtime` forks command fibers in a mount's or owner's scope. Internal. */
 export function createProgram<Model, Message>(options: {
   initial: Model;
+  subscriptions?: ((model: Model) => Subscriptions<Message>) | undefined;
+  inspect?: ((event: ProgramEvent<Model, Message>) => void) | undefined;
   update: (model: Model, message: Message) => OwnedTransition<Model, Message>;
-  onDefect?: (cause: unknown) => void;
+  onDefect?: ((cause: unknown) => void) | undefined;
   runtime?: Pick<UiRuntime<never>, 'runFork'>;
 }): ProgramHandle<Model, Message> {
   const waiters = new Set<{ key: RunKey | undefined; done: () => void }>();
@@ -203,6 +232,29 @@ export function createProgram<Model, Message>(options: {
   // A program publishes one immutable value. It needs no reactive dependency graph;
   // Effect still owns all command fibers, streams, and cancellation below.
   let current = protectSnapshot(options.initial) as Model;
+  const report = (cause: unknown) => reportSafely(options.onDefect ?? reportError, cause);
+  const inspect = options.inspect
+    ? (event: ProgramEvent<Model, Message>) => {
+        try {
+          options.inspect!(event);
+        } catch (error) {
+          report(error);
+        }
+      }
+    : undefined;
+  const commandEvent = inspect
+    ? (
+        command: OwnedCommand<Message>,
+        phase: Extract<ProgramEvent<Model, Message>, { type: 'command' }>['phase'],
+      ) =>
+        inspect({
+          type: 'command',
+          model: current,
+          key: command.key,
+          policy: command.policy,
+          phase,
+        })
+    : undefined;
   const listeners = new Set<(model: Model) => void>();
   type Running = {
     fiber?: Fiber.Fiber<Option.Option<Message>, unknown>;
@@ -213,15 +265,16 @@ export function createProgram<Model, Message>(options: {
   const running = new KeyMap<Group>();
   const live = new Set<Running>();
   const stopped = new Set<() => void>();
+  const busy = () => live.size || running.size || draining || subscriptions?.busy();
   const notifyStopped = () => {
-    if (live.size || running.size || draining) return;
+    if (busy()) return;
     const completed = [...stopped];
     stopped.clear();
     for (const done of completed) done();
   };
   const awaitStopped = (): Effect.Effect<void> =>
     Effect.callback((resume) => {
-      if (live.size === 0 && running.size === 0 && !draining) return resume(Effect.void);
+      if (!busy()) return resume(Effect.void);
       const done = () => resume(Effect.void);
       stopped.add(done);
       return Effect.sync(() => {
@@ -230,17 +283,37 @@ export function createProgram<Model, Message>(options: {
     });
   let disposed = false;
   let draining = false;
-  const queue: Array<{ message: Message; key?: RunKey }> = [];
+  const queue: Array<{
+    message: Message;
+    key: RunKey | undefined;
+    valid: (() => boolean) | undefined;
+  }> = [];
+  const enqueue = (message: Message, key?: RunKey, valid?: () => boolean) => {
+    if (disposed) return;
+    queue.push({ message, key, valid });
+    drain();
+  };
+  const initial = options.subscriptions?.(current);
+  const subscriptions = initial?.create<Message>(
+    options.runtime,
+    (message, valid) => enqueue(message, undefined, valid),
+    report,
+    notifyStopped,
+    inspect
+      ? (key, phase) => inspect({ type: 'subscription', model: current, key, phase })
+      : undefined,
+  );
   const deferred: Array<{ key: RunKey; group: Group }> = [];
   const discard = (
     command: OwnedCommand<Message>,
     reason: 'Cancelled' | 'Superseded' | 'Dropped' | 'Disposed',
   ) => {
+    commandEvent?.(command, phase(reason));
     if (command.onDiscard) {
       try {
         command.onDiscard(reason);
       } catch (error) {
-        reportSafely(options.onDefect ?? reportError, error);
+        report(error);
       }
     }
   };
@@ -298,6 +371,10 @@ export function createProgram<Model, Message>(options: {
               message === undefined ? Option.none<Message>() : Option.some(message as Message),
             ),
           );
+    if (commandEvent) {
+      commandEvent(command, 'started');
+      if (!valid()) return;
+    }
     live.add(task);
     const fiber = options.runtime
       ? options.runtime.runFork(effect)
@@ -307,9 +384,13 @@ export function createProgram<Model, Message>(options: {
       !command.reportsDefectsOnly || !Cause.hasFails(cause) || Cause.hasDies(cause);
     fiber.addObserver((exit) => {
       live.delete(task);
+      commandEvent?.(
+        command,
+        task.reason ? phase(task.reason) : exit._tag === 'Success' ? 'completed' : 'failed',
+      );
       if (!valid()) {
         if (exit._tag === 'Failure' && !Cause.hasInterruptsOnly(exit.cause) && reported(exit.cause))
-          reportSafely(options.onDefect ?? reportError, exit.cause);
+          report(exit.cause);
         notifyStopped();
         command.onSettled?.(exit, task.reason);
         return;
@@ -323,10 +404,10 @@ export function createProgram<Model, Message>(options: {
           try {
             enqueue(exit.value.value, command.key);
           } catch (error) {
-            reportSafely(options.onDefect ?? reportError, error);
+            report(error);
           }
         }
-      } else if (reported(exit.cause)) reportSafely(options.onDefect ?? reportError, exit.cause);
+      } else if (reported(exit.cause)) report(exit.cause);
       if (!disposed && running.get(command.key) === group && !group.active.size) {
         // Process earlier reducer messages and completion subscribers before choosing the
         // next write, so cancellation and latest-queued still apply to all pending work.
@@ -346,26 +427,30 @@ export function createProgram<Model, Message>(options: {
     group.active.add(task);
     launch(next, group, task);
   };
-  const enqueue = (message: Message, key?: RunKey) => {
-    if (disposed) return;
-    queue.push(key === undefined ? { message } : { message, key });
+  const drain = (initialize?: Subscriptions<Message>) => {
     if (draining) return;
     draining = true;
     try {
+      if (initialize) subscriptions!.prepare(initialize.items)();
       while ((queue.length || deferred.length) && !disposed) {
         if (!queue.length) {
           const next = deferred.shift()!;
           advance(next.key, next.group);
           continue;
         }
-        const { message } = queue.shift()!;
+        const { message, valid } = queue.shift()!;
+        if (valid && !valid()) continue;
+        const previous = current;
         const transition = options.update(current as Model, message);
-        for (const key of transition.cancel ?? []) cancel(key);
         const next = protectSnapshot(transition.model) as Model;
+        const sync = subscriptions?.prepare(options.subscriptions!(next).items);
+        for (const key of transition.cancel ?? []) cancel(key);
         if (!Object.is(current, next)) {
           current = next;
           for (const listener of listeners) listener(current as Model);
         }
+        inspect?.({ type: 'message', previous, message, model: current });
+        sync?.();
         const starts: Array<() => void> = [];
         // Admit the entire transition before launching Effects, so a later replacement can
         // supersede earlier work in the same transaction without executing it.
@@ -389,6 +474,7 @@ export function createProgram<Model, Message>(options: {
             if (policy === 'latest-queued')
               for (const pending of group.pending.splice(0)) discard(pending, 'Superseded');
             group.pending.push(command);
+            commandEvent?.(command, 'queued');
             continue;
           }
           if (!group) {
@@ -419,10 +505,21 @@ export function createProgram<Model, Message>(options: {
     disposed = true;
     queue.length = 0;
     deferred.length = 0;
+    subscriptions?.dispose();
     for (const key of running.keys()) cancel(key, 'Disposed');
+    inspect?.({ type: 'closed', model: current });
     listeners.clear();
     notify();
   };
+  inspect?.({ type: 'initial', model: current });
+  if (initial) {
+    try {
+      drain(initial);
+    } catch (error) {
+      dispose();
+      throw error;
+    }
+  }
   return {
     awaitStopped,
     close: () =>
@@ -450,7 +547,7 @@ export function createProgram<Model, Message>(options: {
         try {
           listener(model);
         } catch (error) {
-          reportSafely(options.onDefect ?? reportError, error);
+          report(error);
         }
       };
       listeners.add(receive);

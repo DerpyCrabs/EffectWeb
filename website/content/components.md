@@ -152,3 +152,24 @@ A command is `{ key, policy, effect }`, and the Effect's success is the next mes
 `update` must not run Effects, call prop callbacks or write to the model itself (EW1004); return a copied model and return the work as commands. To notify the parent, return `{ key, policy: 'queue', effect: Effect.sync(() => model.props.onChange(value)) }`. To react when props change, add `receive(model, previous)` to the definition: it runs with the new props already in `model.props` and the old ones in `previous`, and returns a transition like `update`.
 
 The same `update` also works outside a component: `program({ initial, update })` runs it for a whole app, and returns a source to `makeMount` and a `send` for messages that come from outside, such as server events. A child view that reports to the component takes `send` as a prop; see [Telling the parent something happened](/docs/views/#telling-the-parent-something-happened).
+
+## Derive messages from a schema
+
+Use `messages` when you also need validation, decoding or generated [test sequences](/docs/testing/#generate-and-replay-sequences). Existing message types work unchanged.
+
+```ts check
+import { Schema } from 'effect';
+import { messages } from 'effectweb/advanced';
+
+export const Msg = messages({ Clear: {}, Edit: { text: Schema.String } });
+export type Msg = typeof Msg.Type;
+
+export const clear = Msg.create.Clear();
+export const draft = Msg.create.Edit({ text: 'hello' });
+export const decode = Schema.decodeUnknownSync(Msg);
+export const update = (_model: string, message: Msg) => ({
+  model: Msg.match(message, { Clear: () => '', Edit: ({ text }) => text }),
+});
+```
+
+The result extends Effect's `Schema.TaggedUnion`. Each constructor validates the decoded fields and supplies `_tag`. Use the schema's decoder for external input.

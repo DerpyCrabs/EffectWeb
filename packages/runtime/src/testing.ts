@@ -78,3 +78,6 @@ export function renderView<M, E = never>(
     },
   };
 }
+
+export { testHost, type TestHost, type TestProgram, type PendingWork } from './test-host.js';
+export { checkStory, type StorySteps } from './story.js';

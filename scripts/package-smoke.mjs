@@ -183,6 +183,7 @@ const runtimeExports = await import(
 assert.equal(runtimeExports.queryCache, undefined, 'Queries live in @effectweb/query');
 assert.equal(runtimeExports.commandSlot, undefined);
 assert.equal(runtimeExports.commandSlots, undefined);
+assert.equal(typeof runtimeExports.byKey, 'function');
 
 assert.equal(runtimeExports.lazyView, undefined, 'Specialized APIs live in effectweb/advanced');
 const runtimeManifest = JSON.parse(
@@ -203,12 +204,19 @@ assert.ok(existsSync(join(temp, 'node_modules/effectweb/docs/api-runtime.md')));
 const advancedExports = await import(
   pathToFileURL(join(temp, 'node_modules/effectweb/dist/advanced.js')).href
 );
+assert.equal(typeof advancedExports.messages, 'function');
+const profilingExports = await import(
+  pathToFileURL(join(temp, 'node_modules/effectweb/dist/profiling.js')).href
+);
+assert.equal(typeof profilingExports.createInspector, 'function');
 assert.equal(typeof advancedExports.lazyView, 'function');
 assert.equal(typeof advancedExports.shareValue, 'function');
 const testingExports = await import(
   pathToFileURL(join(temp, 'node_modules/effectweb/dist/testing.js')).href
 );
 assert.equal(typeof testingExports.renderView, 'function');
+assert.equal(typeof testingExports.testHost, 'function');
+assert.equal(typeof testingExports.checkStory, 'function');
 run(
   process.platform === 'win32' ? 'npm.cmd' : 'npm',
   [
@@ -422,6 +430,7 @@ for (const file of [
   'effect-contract.typecheck.ts',
   'scoped.typecheck.tsx',
   'commands.typecheck.ts',
+  'messages.typecheck.ts',
   'owner-task.typecheck.tsx',
   'lazy.typecheck.tsx',
   'portal.typecheck.tsx',
@@ -547,6 +556,13 @@ assert.ok(
   !bundle.includes('An EffectWeb profile is already active'),
   'Profiler capture implementation leaked into production',
 );
+for (const marker of [
+  'Duplicate subscription key',
+  'EffectWeb inspector',
+  'TestHost encountered',
+]) {
+  assert.ok(!bundle.includes(marker), `Unused runtime feature leaked into the bundle: ${marker}`);
+}
 assert.ok(!bundle.includes('lucide-a-arrow-down'), 'Unused icon leaked into the bundle');
 assert.ok(
   !bundle.includes('Could not load Lucide icon'),

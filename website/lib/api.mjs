@@ -26,7 +26,7 @@ export const modules = [
     'runtime',
     'advanced',
     'effectweb/advanced',
-    'Adapter building blocks and custom render comparison.',
+    'Schema messages, adapter building blocks and custom render comparison.',
   ],
   [
     'runtime',
@@ -34,7 +34,12 @@ export const modules = [
     'effectweb/testing',
     'Helpers for testing views, programs and cancellation.',
   ],
-  ['runtime', 'profiling', 'effectweb/profiling', 'Opt-in bounded performance attribution.'],
+  [
+    'runtime',
+    'profiling',
+    'effectweb/profiling',
+    'Program history and opt-in performance profiling.',
+  ],
   ['query', 'index', '@effectweb/query', 'Cached server data.'],
   [
     'compiler',
@@ -127,7 +132,19 @@ export const referencePages = [
       ],
       [
         'Async work',
-        ['program', 'RunPolicy', 'RunKey', 'Command', 'Transition', 'Program', 'RunningProgram'],
+        [
+          'program',
+          'RunPolicy',
+          'RunKey',
+          'Command',
+          'byKey',
+          'Subscription',
+          'Subscriptions',
+          'Transition',
+          'ProgramEvent',
+          'Program',
+          'RunningProgram',
+        ],
       ],
       ['Showing results', ['available', 'resourceError']],
       ['Sources', ['observe', 'mapSource', 'atomSource', 'clock', 'Source']],

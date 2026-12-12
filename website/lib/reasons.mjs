@@ -10,6 +10,8 @@ export const reasons = {
     'The controller contract for immutable reads, field updates, task keys, owned resources, and teardown. Its methods keep work and publication at the same ownership boundary.',
   QueryCache:
     'The cache contract for prefetching, reading, writing, invalidating, canceling and resetting queries. Methods below expose argument-based identity; close waits for teardown.',
+  byKey:
+    'Declare the streams needed by the current model. A key keeps its resource until it disappears. Include changing inputs in the key to restart a stream. See the task guide for examples.',
   RunPolicy:
     'Choose what a new request does to work already running in its key: replace, drop, queue, latest-queued, or parallel. See the task guide for policy tradeoffs.',
   View: 'A reusable presentation definition with model and message types. A view with a message type is the root of a component, program or mount; a child that needs the dispatcher takes send as a prop.',

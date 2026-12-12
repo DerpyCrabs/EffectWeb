@@ -43,14 +43,7 @@ function createRuntime<R>(
     Effect.provideContext(effect, context);
   const command = <M>(value: OwnedCommand<M, R>): OwnedCommand<M> =>
     value.stream
-      ? {
-          ...value,
-          stream: Stream.unwrap(
-            Effect.map(Effect.scope, (scope) =>
-              value.stream!.pipe(Stream.provideContext(Context.add(context, Scope.Scope, scope))),
-            ),
-          ),
-        }
+      ? { ...value, stream: provideStream(value.stream, context) }
       : 'action' in value && value.action
         ? { ...value, action: provide(Effect.scoped(value.action)) }
         : { ...value, effect: provide(Effect.scoped(value.effect!)) };
@@ -64,3 +57,15 @@ function createRuntime<R>(
   };
 }
 export const defaultUiRuntime = /* @__PURE__ */ uiRuntime(Context.empty());
+
+/** Supply application services while preserving the stream's fresh resource scope. */
+export function provideStream<A, R>(
+  stream: Stream.Stream<A, never, R | Scope.Scope>,
+  context: Context.Context<R>,
+) {
+  return Stream.unwrap(
+    Effect.map(Effect.scope, (scope) =>
+      stream.pipe(Stream.provideContext(Context.add(context, Scope.Scope, scope))),
+    ),
+  );
+}

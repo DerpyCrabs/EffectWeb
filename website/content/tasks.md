@@ -256,3 +256,37 @@ export const afterSave = Effect.gen(function* () {
 | `cancel(key)`, `replace`, `latest-queued`, `drop`, or the owner is closed | interruption             |
 
 Like `FiberMap.run` with `onlyIfMissing`, a dropped or discarded request is an interruption. A failure during finalization is a failure even when interruption triggered it.
+
+## Subscribe while a model needs a stream
+
+A program or [message component](/docs/components/#named-messages) can declare `subscriptions: model => byKey(…)`. Put every input that should restart the stream in its key. Construct stream descriptions here and acquire resources lazily inside the stream.
+
+```ts check
+import { Stream } from 'effect';
+import { byKey, program } from 'effectweb';
+
+type Msg = { type: 'Open'; room: string } | { type: 'Line'; text: string };
+declare const lines: (room: string) => Stream.Stream<string>; // @hide
+export const chat = program({
+  initial: { room: '', last: '' },
+  update: (model, message: Msg) => ({
+    model:
+      message.type === 'Open' ? { room: message.room, last: '' } : { ...model, last: message.text },
+  }),
+  subscriptions: ({ room }) =>
+    byKey(
+      room
+        ? [
+            {
+              key: ['room', room],
+              stream: Stream.map(lines(room), (text): Msg => ({ type: 'Line', text })),
+            },
+          ]
+        : [],
+    ),
+});
+```
+
+EffectWeb reconciles the initial model and each transition, including changes to component props. Equal keys keep their original stream even after it finishes. Remove and re-add the key to run it again. Duplicate keys in a single list throw before publication.
+
+Removed streams lose permission to publish immediately. New streams wait for retiring finalizers. A stream can use the same services as a command. Turn expected failures into messages inside the stream. Defects go to the program's defect handler. Subscriptions have their own keys and leave `awaitIdle()` free to wait for commands. Use `close()` to interrupt and join all owned work.

@@ -9,3 +9,5 @@ export { shareValue, type ShareFields } from './share.js';
 // Explicit rendering optimizations
 export { memoView } from './dom.js';
 export { lazyView, type LazyViewOptions } from './lazy.js';
+
+export { messages } from './messages.js';

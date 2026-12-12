@@ -51,6 +51,7 @@ export {
   type RunKey,
   type Command,
   type Program,
+  type ProgramEvent,
   type RunningProgram,
   type Send,
   type Transition,
@@ -59,3 +60,5 @@ export {
 // Sources
 export { mapSource, clock, type Source } from './source.js';
 export { atomSource } from './atom.js';
+
+export { byKey, type Subscription, type Subscriptions } from './subscriptions.js';

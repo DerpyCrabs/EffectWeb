@@ -10,3 +10,4 @@ export {
   type ProfileLocation,
   type ProfileKind,
 } from './profile.js';
+export { createInspector, type Inspection } from './inspector.js';
