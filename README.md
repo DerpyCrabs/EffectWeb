@@ -73,7 +73,7 @@ This package is a client-side renderer without SSR, hydration, or built-in routi
 
 ## Development
 
-Requires Rust 1.97+ with Cargo, rustfmt and Clippy, plus Node.js 22.14+.
+Requires Rust 1.98+ with Cargo, rustfmt and Clippy, plus Node.js 22.14+.
 
 ```sh
 npm ci

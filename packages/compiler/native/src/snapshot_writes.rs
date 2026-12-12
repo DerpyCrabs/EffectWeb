@@ -69,14 +69,12 @@ fn shape<'a>(
                 return None;
             };
             for prop in record.properties.iter().rev() {
-                let ObjectPropertyKind::ObjectProperty(prop) = prop else {
-                    return None;
-                };
-                if prop.computed {
+                let key = prop.key()?;
+                if key.is_computed() {
                     return None;
                 }
-                if prop.key.static_name()? == name {
-                    return resolve(index, &prop.value);
+                if key.static_name()? == name {
+                    return resolve(index, &prop.as_property()?.value);
                 }
             }
             None

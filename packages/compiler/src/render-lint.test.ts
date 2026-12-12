@@ -25,6 +25,8 @@ it.each([
   `let external='old'; const read=()=>external; view(model=><p>{read()}</p>);`,
   `let external='old'; function read(){return external;} const label=()=>read(); view(model=><p>{label()}</p>);`,
   `const clock=Date; view(model=><p>{clock.now()}</p>);`,
+  `const clock={now(){return Date.now()}}; view(model=><p>{clock.now()}</p>);`,
+  `const clock={get now(){return Date.now()}}; view(model=><p>{clock.now}</p>);`,
   `const clock=Date; const now=()=>clock.now(); view(model=><p>{now()}</p>);`,
   `let external='old'; const read=()=>external; const alias=read; view(model=><p>{alias()}</p>);`,
   `let external='old'; const read=()=>external; view(model=>{const alias=read;return <p>{alias()}</p>;});`,

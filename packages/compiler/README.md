@@ -17,7 +17,7 @@ The compiler lowers JSX syntax. Calls, callbacks, local variables, control flow,
 
 Every file containing JSX is compiled unless a `@jsxImportSource` pragma in a comment before the first statement names another runtime, which leaves the file to that runtime. Files without JSX are linted when they import `effectweb`, one of its subpaths or an `@effectweb/*` package. `compile` returns other files unchanged. `importSource` and `runtimeModule` options customize these module names. The package also supports the standard automatic JSX transform through `effectweb/jsx-runtime`; the native compiler adds source metadata in development.
 
-Requires Node.js 22.14+. Optional packages provide binaries for glibc Linux x64/arm64, macOS x64/arm64, and Windows x64. Keep optional dependencies enabled. Installation does not compile Rust. Framework contributors build from source using Rust 1.96+.
+Requires Node.js 22.14+. Optional packages provide binaries for glibc Linux x64/arm64, macOS x64/arm64, and Windows x64. Keep optional dependencies enabled. Installation does not compile Rust. Framework contributors build from source using Rust 1.98+.
 
 See [EffectWeb](https://github.com/DerpyCrabs/EffectWeb) for authoring and development instructions.
 

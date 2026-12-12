@@ -4,6 +4,7 @@
 //!   itself, so calling a prop callback or `Effect.run*` in its body is reported, as is
 //!   writing to the model it was given (EW1004).
 //! - `makeMount(…)` returns an Effect; called as a statement it mounts nothing (EW1006).
+use crate::render_lint::Callable;
 use oxc::{
     ast::ast::*,
     ast_visit::{Visit, walk},
@@ -151,18 +152,24 @@ impl<'a> Visit<'a> for OwnedWork {
                 call.arguments.first().and_then(Argument::as_expression)
         {
             for property in &definition.properties {
-                let ObjectPropertyKind::ObjectProperty(property) = property else {
-                    continue;
-                };
-                if !property.key.is_specific_static_name("update") {
+                if !property
+                    .key()
+                    .is_some_and(|key| key.is_specific_static_name("update"))
+                {
                     continue;
                 }
-                let params = match property.value.without_parentheses() {
-                    Expression::ArrowFunctionExpression(function) => &function.params,
-                    Expression::FunctionExpression(function) => &function.params,
-                    _ => continue,
+                let update = match property {
+                    ObjectPropertyKind::ObjectProperty(property) => {
+                        match property.value.without_parentheses() {
+                            Expression::ArrowFunctionExpression(f) => Callable::Arrow(f),
+                            Expression::FunctionExpression(f) => Callable::Function(f),
+                            _ => continue,
+                        }
+                    }
+                    ObjectPropertyKind::MethodProperty(method) => Callable::Function(&method.value),
+                    ObjectPropertyKind::SpreadProperty(_) => continue,
                 };
-                let model = params.items.first().and_then(|parameter| {
+                let model = update.params().items.first().and_then(|parameter| {
                     parameter
                         .pattern
                         .get_binding_identifier()
@@ -173,16 +180,13 @@ impl<'a> Visit<'a> for OwnedWork {
                     found: vec![],
                     mutations: vec![],
                 };
-                match property.value.without_parentheses() {
-                    Expression::ArrowFunctionExpression(function) => {
-                        transition.visit_arrow_function_body(&function.body);
-                    }
-                    Expression::FunctionExpression(function) => {
-                        if let Some(body) = &function.body {
+                match update {
+                    Callable::Arrow(f) => transition.visit_arrow_function_body(&f.body),
+                    Callable::Function(f) => {
+                        if let Some(body) = &f.body {
                             transition.visit_function_body(body);
                         }
                     }
-                    _ => {}
                 }
                 self.impure.append(&mut transition.found);
                 self.mutations.append(&mut transition.mutations);

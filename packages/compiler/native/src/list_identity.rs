@@ -143,7 +143,7 @@ fn literal(expression: &Expression<'_>) -> bool {
             .all(|element| element.as_expression().is_some_and(literal)),
         Expression::ObjectExpression(object) => object.properties.iter().all(|property| {
             matches!(property, ObjectPropertyKind::ObjectProperty(property)
-                if !property.computed && literal(&property.value))
+                if !property.key.is_computed() && literal(&property.value))
         }),
         _ => false,
     }
@@ -441,8 +441,7 @@ fn inline_function(argument: Option<&Argument<'_>>) -> bool {
 }
 fn explicit_identity(call: &CallExpression<'_>) -> bool {
     matches!(call.arguments.get(2).and_then(Argument::as_expression), Some(Expression::ObjectExpression(options))
-        if options.properties.iter().any(|p| matches!(p, ObjectPropertyKind::ObjectProperty(p)
-            if p.key.static_name().is_some_and(|key| key == "identity"))))
+        if options.find_property("identity").is_some())
 }
 
 impl<'a> Visit<'a> for InlineBindings {
@@ -492,11 +491,7 @@ impl<'a> Visit<'a> for InlineBindings {
         }
     }
     fn visit_object_expression(&mut self, object: &ObjectExpression<'a>) {
-        let has_identity = object.properties.iter().any(|property| {
-            matches!(property, ObjectPropertyKind::ObjectProperty(property)
-                if property.key.static_name().is_some_and(|name| name == "identity"))
-        });
-        if has_identity {
+        if object.find_property("identity").is_some() {
             for property in &object.properties {
                 if let ObjectPropertyKind::SpreadProperty(spread) = property
                     && let Expression::CallExpression(call) = spread.argument.without_parentheses()
@@ -696,13 +691,8 @@ impl SetupScan<'_> {
             None
             | Some(Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)) => {}
             Some(Expression::ObjectExpression(object)) => {
-                let has_update = object.properties.iter().any(|property| match property {
-                    ObjectPropertyKind::ObjectProperty(property) => property
-                        .key
-                        .static_name()
-                        .is_some_and(|name| name == "update"),
-                    ObjectPropertyKind::SpreadProperty(_) => true,
-                });
+                let has_update = object.find_property("update").is_some()
+                    || object.properties.iter().any(ObjectPropertyKind::is_spread);
                 if has_update {
                     self.unknown_result = true;
                 }

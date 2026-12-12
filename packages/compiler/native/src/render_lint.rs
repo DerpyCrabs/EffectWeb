@@ -39,7 +39,7 @@ impl<'a> Callable<'a> {
             Self::Function(f) => f.span,
         }
     }
-    fn params(self) -> &'a FormalParameters<'a> {
+    pub(super) fn params(self) -> &'a FormalParameters<'a> {
         match self {
             Self::Arrow(f) => &f.params,
             Self::Function(f) => &f.params,
@@ -431,20 +431,13 @@ impl<'a> Analyzer<'a, '_> {
             }
             BindingPattern::ObjectPattern(n) => {
                 for property in &n.properties {
-                    if property.computed
-                        && let Some(expression) = property.key.as_expression()
-                    {
+                    if let Some(expression) = property.key.as_expression() {
                         let previous = self.bindings.clone();
                         self.bindings = Rc::new(output.clone());
                         self.visit_expression(expression);
                         self.bindings = previous;
                     }
-                    let name = self.key(
-                        &property.key,
-                        property.computed,
-                        &Rc::new(output.clone()),
-                        depth + 1,
-                    );
+                    let name = self.key(&property.key, &Rc::new(output.clone()), depth + 1);
                     let value = name
                         .map(|name| self.member(input.clone(), &name, depth + 1))
                         .unwrap_or_else(|| Value::unknown("a dynamic property"));
@@ -460,7 +453,7 @@ impl<'a> Analyzer<'a, '_> {
             }
             BindingPattern::ArrayPattern(n) => {
                 for (position, element) in n.elements.iter().enumerate() {
-                    if let Some(element) = element {
+                    if let Some(element) = element.as_binding_pattern() {
                         let value = self.member(input.clone(), &position.to_string(), depth + 1);
                         self.bind(element, value, output, depth + 1);
                     }
@@ -479,11 +472,10 @@ impl<'a> Analyzer<'a, '_> {
     fn key(
         &mut self,
         key: &'a PropertyKey<'a>,
-        computed: bool,
         bindings: &Rc<Bindings<'a>>,
         depth: usize,
     ) -> Option<String> {
-        if !computed {
+        if !key.is_computed() {
             return key
                 .static_name()
                 .and_then(|name| name.as_str().map(str::to_owned));
@@ -512,6 +504,13 @@ impl<'a> Analyzer<'a, '_> {
         }
         result.kind = Kind::Union(values);
         result
+    }
+    fn function_value(f: &'a Function<'a>, bindings: &Rc<Bindings<'a>>) -> Value<'a> {
+        Value::new(Kind::Function(FunctionValue {
+            callable: Callable::Function(f),
+            bindings: bindings.clone(),
+            receiver: None,
+        }))
     }
     fn resolve(
         &mut self,
@@ -554,11 +553,7 @@ impl<'a> Analyzer<'a, '_> {
                 bindings: bindings.clone(),
                 receiver: self.receiver.clone().map(Box::new),
             })),
-            Expression::FunctionExpression(f) => Value::new(Kind::Function(FunctionValue {
-                callable: Callable::Function(f),
-                bindings: bindings.clone(),
-                receiver: None,
-            })),
+            Expression::FunctionExpression(f) => Self::function_value(f, bindings),
             Expression::ObjectExpression(n) => {
                 let mut v = Value::new(Kind::Object(
                     n,
@@ -710,36 +705,44 @@ impl<'a> Analyzer<'a, '_> {
             Kind::Object(n, bindings) => {
                 let mut selected = None;
                 for property in n.properties.iter().rev() {
-                    match property {
-                        ObjectPropertyKind::ObjectProperty(property) => {
-                            let key =
-                                self.key(&property.key, property.computed, &bindings, depth + 1);
-                            if key.is_none() {
-                                selected = Some(Value::unknown("a computed object property"));
-                                break;
-                            }
-                            if key.as_deref() != Some(name) {
-                                continue;
-                            }
-                            let mut value = self.resolve(&property.value, &bindings, depth + 1);
-                            if let Kind::Function(function) = &mut value.kind {
-                                function.receiver = Some(Box::new(object.clone()));
-                            }
-                            if property.kind == PropertyKind::Get {
-                                self.invoke(value.clone(), &[], property.span, self.phase);
-                                value = self.returned(value, &[], property.span, depth + 1);
-                            }
+                    if let ObjectPropertyKind::SpreadProperty(spread) = property {
+                        let spread = self.resolve(&spread.argument, &bindings, depth + 1);
+                        if let Some(value) = self.known_field(spread, name, depth + 1) {
                             selected = Some(value);
                             break;
                         }
-                        ObjectPropertyKind::SpreadProperty(property) => {
-                            let spread = self.resolve(&property.argument, &bindings, depth + 1);
-                            if let Some(value) = self.known_field(spread, name, depth + 1) {
-                                selected = Some(value);
-                                break;
-                            }
-                        }
+                        continue;
                     }
+                    let Some(key) = property
+                        .key()
+                        .and_then(|key| self.key(key, &bindings, depth + 1))
+                    else {
+                        selected = Some(Value::unknown("a computed object property"));
+                        break;
+                    };
+                    if key != name {
+                        continue;
+                    }
+                    let mut value = match property {
+                        ObjectPropertyKind::ObjectProperty(p) => {
+                            self.resolve(&p.value, &bindings, depth + 1)
+                        }
+                        ObjectPropertyKind::MethodProperty(p) => {
+                            Self::function_value(&p.value, &bindings)
+                        }
+                        ObjectPropertyKind::SpreadProperty(_) => unreachable!(),
+                    };
+                    if let Kind::Function(function) = &mut value.kind {
+                        function.receiver = Some(Box::new(object.clone()));
+                    }
+                    if let ObjectPropertyKind::MethodProperty(method) = property
+                        && method.kind == ObjectMethodKind::Get
+                    {
+                        self.invoke(value.clone(), &[], method.span, self.phase);
+                        value = self.returned(value, &[], method.span, depth + 1);
+                    }
+                    selected = Some(value);
+                    break;
                 }
                 selected.unwrap_or_else(|| {
                     Value::new(Kind::Member(Box::new(object.clone()), name.into()))
@@ -808,15 +811,10 @@ impl<'a> Analyzer<'a, '_> {
         if let Kind::Object(n, bindings) = &object.kind {
             let mut possible = false;
             for property in &n.properties {
-                match property {
-                    ObjectPropertyKind::SpreadProperty(_) => {
-                        possible = true;
-                    }
-                    ObjectPropertyKind::ObjectProperty(p) => {
-                        let key = self.key(&p.key, p.computed, bindings, depth + 1);
-                        possible |= key.is_none() || key.as_deref() == Some(name);
-                    }
-                }
+                let key = property
+                    .key()
+                    .and_then(|key| self.key(key, bindings, depth + 1));
+                possible |= key.is_none() || key.as_deref() == Some(name);
             }
             if !possible {
                 return None;
@@ -1703,13 +1701,13 @@ impl<'a> Analyzer<'a, '_> {
         match &value.kind {
             Kind::Object(object, bindings) => {
                 object.properties.iter().any(|property| match property {
+                    ObjectPropertyKind::MethodProperty(_) => true,
                     ObjectPropertyKind::ObjectProperty(property) => {
-                        property.kind != PropertyKind::Init
-                            || matches!(
-                                unwrap(&property.value),
-                                Expression::ArrowFunctionExpression(_)
-                                    | Expression::FunctionExpression(_)
-                            )
+                        matches!(
+                            unwrap(&property.value),
+                            Expression::ArrowFunctionExpression(_)
+                                | Expression::FunctionExpression(_)
+                        )
                     }
                     ObjectPropertyKind::SpreadProperty(spread) => {
                         let value = self.resolve(&spread.argument, bindings, 0);
@@ -1825,7 +1823,11 @@ impl<'a> Analyzer<'a, '_> {
             }
             // `[a[i], a[j]] = [a[j], a[i]]` and `({ x } = value)`: each target is checked alone.
             AssignmentTarget::ArrayAssignmentTarget(array) => {
-                for element in array.elements.iter().flatten() {
+                for element in array
+                    .elements
+                    .iter()
+                    .filter_map(ArrayAssignmentTargetElement::as_assignment_target_maybe_default)
+                {
                     self.maybe_default_target(element, span);
                 }
                 if let Some(rest) = &array.rest {
@@ -1925,6 +1927,10 @@ impl<'a> Analyzer<'a, '_> {
                     match property {
                         ObjectPropertyKind::ObjectProperty(p) => {
                             let field = self.resolve(&p.value, &bindings, 0);
+                            self.embedded(field, p.span, depth + 1, phase);
+                        }
+                        ObjectPropertyKind::MethodProperty(p) => {
+                            let field = Self::function_value(&p.value, &bindings);
                             self.embedded(field, p.span, depth + 1, phase);
                         }
                         ObjectPropertyKind::SpreadProperty(p) => {
@@ -2247,14 +2253,14 @@ impl<'a> Visit<'a> for Analyzer<'a, '_> {
         let n = self.alloc(n);
         if let Expression::ObjectExpression(object) = unwrap(&n.argument) {
             for property in &object.properties {
+                if let Some(e) = property.key().and_then(PropertyKey::as_expression) {
+                    self.visit_expression(e);
+                }
                 match property {
-                    ObjectPropertyKind::ObjectProperty(p) => {
-                        if p.computed
-                            && let Some(e) = p.key.as_expression()
-                        {
-                            self.visit_expression(e);
-                        }
-                        self.attribute_value(&p.value);
+                    ObjectPropertyKind::ObjectProperty(p) => self.attribute_value(&p.value),
+                    ObjectPropertyKind::MethodProperty(p) => {
+                        let method = Self::function_value(&p.value, &self.bindings);
+                        self.invoke(method, &[Value::owned(true)], p.span, self.attribute_phase);
                     }
                     ObjectPropertyKind::SpreadProperty(p) => self.visit_expression(&p.argument),
                 }
