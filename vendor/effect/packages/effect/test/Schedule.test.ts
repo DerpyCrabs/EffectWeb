@@ -78,6 +78,37 @@ describe("Schedule", () => {
           Duration.seconds(5)
         ])
       }))
+
+    it.effect.each(["left", "right"] as const)(
+      "min - keeps a completed %s child inactive for the current run",
+      (side) =>
+        Effect.gen(function*() {
+          const fastDelay = Duration.millis(10)
+          const slowDelay = Duration.millis(100)
+          const fast = Schedule.while(Schedule.spaced(fastDelay), ({ input }) => input !== "stop fast")
+          const slow = Schedule.spaced(slowDelay).pipe(Schedule.upTo({ times: 3 }))
+          const schedule = Schedule.min(side === "left" ? [fast, slow] : [slow, fast])
+          const step = yield* Schedule.toStep(schedule)
+
+          assert.deepStrictEqual(
+            [yield* step(0, "run"), yield* step(10, "stop fast"), yield* step(110, "run")],
+            [
+              [fastDelay, fastDelay],
+              [slowDelay, slowDelay],
+              [slowDelay, slowDelay]
+            ]
+          )
+
+          const done = yield* Pull.catchDone(
+            step(210, "run").pipe(Effect.as(undefined)),
+            Effect.succeed
+          )
+          assert.deepStrictEqual(done, Duration.zero)
+
+          const freshStep = yield* Schedule.toStep(schedule)
+          assert.deepStrictEqual(yield* freshStep(0, "run"), [fastDelay, fastDelay])
+        })
+    )
   })
 
   describe("sequencing", () => {
@@ -280,6 +311,13 @@ describe("Schedule", () => {
   })
 
   describe("cron", () => {
+    it.effect("waits for the next match when the delay to the current one rounds to zero", () =>
+      Effect.gen(function*() {
+        const step = yield* Schedule.toStep(Schedule.cron("* * * * * *"))
+        const [, delay] = yield* step(1999.9999999999998, undefined)
+        expect(Duration.toMillis(delay)).toBe(1000)
+      }))
+
     it.effect("should recur on interval matching cron expression", () =>
       Effect.gen(function*() {
         const now = new Date(2024, 0, 1, 0, 0, 35).getTime()
@@ -625,6 +663,14 @@ describe("Schedule", () => {
           Duration.zero
         ])
       }))
+
+    it.effect("waits a full window when the delay to the boundary rounds to zero", () =>
+      Effect.gen(function*() {
+        const step = yield* Schedule.toStep(Schedule.fixed("1 second"))
+        yield* step(1000, undefined)
+        const [, delay] = yield* step(1999.9999999999998, undefined)
+        expect(delay).toEqual(Duration.seconds(1))
+      }))
   })
 
   describe("windowed", () => {
@@ -634,6 +680,14 @@ describe("Schedule", () => {
         const inputs = Array.makeBy(5, constUndefined)
         const output = yield* runDelays(schedule, inputs)
         expect(output).toEqual(Array.makeBy(5, constant(Duration.seconds(1))))
+      }))
+
+    it.effect("waits a full window when the delay to the boundary rounds to zero", () =>
+      Effect.gen(function*() {
+        const step = yield* Schedule.toStep(Schedule.windowed("1 second"))
+        yield* step(1000, undefined)
+        const [, delay] = yield* step(1999.9999999999998, undefined)
+        expect(delay).toEqual(Duration.seconds(1))
       }))
 
     it.effect("delays until the nearest window boundary", () =>

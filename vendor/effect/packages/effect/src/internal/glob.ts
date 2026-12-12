@@ -1,13 +1,17 @@
 import * as Arr from "../Array.ts"
+import * as Deferred from "../Deferred.ts"
 import * as Effect from "../Effect.ts"
+import * as Fiber from "../Fiber.ts"
 import type * as FileSystem from "../FileSystem.ts"
 import * as Order from "../Order.ts"
+import type * as PathFilter from "../PathFilter.ts"
 import type { PlatformError } from "../PlatformError.ts"
 import * as Predicate from "../Predicate.ts"
+import * as PathFilterEngine from "./pathFilter.ts"
 
 /** @internal */
 export type Token =
-  | { readonly _tag: "Char"; readonly value: string }
+  | { readonly _tag: "Char"; readonly code: number }
   | { readonly _tag: "Any" }
   | { readonly _tag: "Star" }
   /** `ranges` holds inclusive code point pairs: `[from0, to0, from1, to1, ...]`. */
@@ -17,7 +21,13 @@ export type Token =
 export type Node =
   | { readonly _tag: "Globstar" }
   | { readonly _tag: "Literal"; readonly value: string }
-  | { readonly _tag: "Wildcard"; readonly tokens: ReadonlyArray<Token>; readonly leadingDot: boolean }
+  | {
+    readonly _tag: "Wildcard"
+    readonly tokens: ReadonlyArray<Token>
+    readonly leadingDot: boolean
+    /** Set when the segment is `prefix*suffix`, which needs no backtracking. */
+    readonly affixes: { readonly prefix: string; readonly suffix: string } | undefined
+  }
   /** Ends one expanded pattern. */
   | { readonly _tag: "End"; readonly directoryOnly: boolean }
 
@@ -33,6 +43,21 @@ export interface Compiled {
   readonly nodes: ReadonlyArray<Node>
   readonly initial: States
   readonly dot: boolean
+  /** The same automaton as bitmasks for `match`, when `nodes` fits in 32 bits. */
+  readonly masks: Masks | undefined
+}
+
+/**
+ * Node sets where bit `i` stands for `nodes[i]`.
+ *
+ * @internal
+ */
+export interface Masks {
+  readonly initial: number
+  readonly globstar: number
+  readonly end: number
+  /** `End` nodes that also accept files. */
+  readonly endFile: number
 }
 
 // -----------------------------------------------------------------------------
@@ -56,7 +81,41 @@ export const compile = (patterns: ReadonlyArray<string>, dot: boolean): Compiled
       }
     }
   }
-  return { nodes, initial: closure(nodes, starts), dot }
+  return fromNodes(nodes, starts, dot)
+}
+
+/**
+ * Builds an automaton from nodes laid out as `compile` does, starting at
+ * `starts`.
+ *
+ * @internal
+ */
+export const fromNodes = (nodes: ReadonlyArray<Node>, starts: Set<number>, dot: boolean): Compiled => {
+  const initial = closure(nodes, starts)
+  return { nodes, initial, dot, masks: nodes.length <= 32 ? compileMasks(nodes, initial) : undefined }
+}
+
+const compileMasks = (nodes: ReadonlyArray<Node>, initial: States): Masks => {
+  let start = 0
+  for (const state of initial) {
+    start |= 1 << state
+  }
+  let globstar = 0
+  let end = 0
+  let endFile = 0
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i]
+    const bit = 1 << i
+    if (node._tag === "Globstar") {
+      globstar |= bit
+    } else if (node._tag === "End") {
+      end |= bit
+      if (!node.directoryOnly) {
+        endFile |= bit
+      }
+    }
+  }
+  return { initial: start, globstar, end, endFile }
 }
 
 // Reject UNC paths rather than collapsing them into local absolute paths.
@@ -150,7 +209,7 @@ const compileSegment = (chars: ReadonlyArray<string>): Node => {
     const char = chars[i]
     if (char === "\\" && i + 1 < chars.length) {
       literal += chars[++i]
-      tokens.push({ _tag: "Char", value: chars[i] })
+      tokens.push({ _tag: "Char", code: chars[i].codePointAt(0)! })
     } else if (char === "*") {
       magic = true
       if (tokens[tokens.length - 1]?._tag !== "Star") {
@@ -164,7 +223,7 @@ const compileSegment = (chars: ReadonlyArray<string>): Node => {
       if (parsed === undefined) {
         classes = false
         literal += char
-        tokens.push({ _tag: "Char", value: char })
+        tokens.push({ _tag: "Char", code: char.codePointAt(0)! })
       } else {
         magic = true
         tokens.push(parsed.token)
@@ -172,17 +231,49 @@ const compileSegment = (chars: ReadonlyArray<string>): Node => {
       }
     } else {
       literal += char
-      tokens.push({ _tag: "Char", value: char })
+      tokens.push({ _tag: "Char", code: char.codePointAt(0)! })
     }
   }
-  if (!magic) {
-    return { _tag: "Literal", value: literal }
-  }
-  const first = tokens[0]
-  return { _tag: "Wildcard", tokens, leadingDot: first._tag === "Char" && first.value === "." }
+  return magic ? makeWildcard(tokens) : { _tag: "Literal", value: literal }
 }
 
-const range = (from: string, to: string): Array<number> => [from.codePointAt(0)!, to.codePointAt(0)!]
+/** @internal */
+export const makeWildcard = (tokens: ReadonlyArray<Token>): Node => {
+  const first = tokens[0]
+  return {
+    _tag: "Wildcard",
+    tokens,
+    leadingDot: first?._tag === "Char" && first.code === 0x2e,
+    affixes: compileAffixes(tokens)
+  }
+}
+
+// Lone surrogates stay on the token path: `startsWith` would match them
+// against half of a surrogate pair.
+const compileAffixes = (
+  tokens: ReadonlyArray<Token>
+): { readonly prefix: string; readonly suffix: string } | undefined => {
+  let prefix = ""
+  let suffix: string | undefined
+  for (const token of tokens) {
+    if (token._tag === "Star" && suffix === undefined) {
+      suffix = ""
+    } else if (token._tag === "Char" && (token.code < 0xd800 || token.code > 0xdfff)) {
+      const char = String.fromCodePoint(token.code)
+      if (suffix === undefined) {
+        prefix += char
+      } else {
+        suffix += char
+      }
+    } else {
+      return undefined
+    }
+  }
+  return suffix === undefined ? undefined : { prefix, suffix }
+}
+
+/** @internal */
+export const range = (from: string, to: string): Array<number> => [from.codePointAt(0)!, to.codePointAt(0)!]
 
 const posixClasses: Record<string, ReadonlyArray<number>> = {
   alnum: [...range("0", "9"), ...range("A", "Z"), ...range("a", "z")],
@@ -392,16 +483,16 @@ const expandSequence = (sequence: BraceSequence): Array<string> => {
 // matching
 // -----------------------------------------------------------------------------
 
-const matchToken = (token: Token, char: string): boolean => {
+/** @internal */
+export const matchToken = (token: Token, code: number): boolean => {
   switch (token._tag) {
     case "Char":
-      return token.value === char
+      return token.code === code
     case "Any":
       return true
     case "Star":
       return false
     case "Class": {
-      const code = char.codePointAt(0)!
       let found = false
       for (let i = 0; i < token.ranges.length && !found; i += 2) {
         found = code >= token.ranges[i] && code <= token.ranges[i + 1]
@@ -411,31 +502,41 @@ const matchToken = (token: Token, char: string): boolean => {
   }
 }
 
+// UTF-16 length of the code point
+const width = (code: number): number => code > 0xffff ? 2 : 1
+
 // Backtrack only to the last `*`, bounding retries by tokens × characters.
 const matchWildcard = (
   node: Extract<Node, { _tag: "Wildcard" }>,
   name: string,
-  chars: ReadonlyArray<string>,
   dot: boolean
 ): boolean => {
   if (name === "." || name === ".." || (name.startsWith(".") && !dot && !node.leadingDot)) {
     return false
+  }
+  if (node.affixes !== undefined) {
+    const { prefix, suffix } = node.affixes
+    return name.length >= prefix.length + suffix.length && name.startsWith(prefix) && name.endsWith(suffix)
   }
   const { tokens } = node
   let t = 0
   let c = 0
   let star = -1
   let resume = 0
-  while (c < chars.length) {
+  while (c < name.length) {
     if (tokens[t]?._tag === "Star") {
       star = t++
       resume = c
-    } else if (t < tokens.length && matchToken(tokens[t], chars[c])) {
+      continue
+    }
+    const code = name.codePointAt(c)!
+    if (t < tokens.length && matchToken(tokens[t], code)) {
       t++
-      c++
+      c += width(code)
     } else if (star !== -1) {
       t = star + 1
-      c = ++resume
+      resume += width(name.codePointAt(resume)!)
+      c = resume
     } else {
       return false
     }
@@ -468,7 +569,6 @@ const step = (compiled: Compiled, states: States, name: string): Step => {
   const viaGlobstar = new Set<number>()
   // only a literal segment can name the root of an absolute path
   const root = isRoot(name)
-  let chars: ReadonlyArray<string> | undefined
   for (const state of states) {
     const node = compiled.nodes[state]
     switch (node._tag) {
@@ -485,7 +585,7 @@ const step = (compiled: Compiled, states: States, name: string): Step => {
         break
       }
       case "Wildcard": {
-        if (!root && matchWildcard(node, name, chars ??= Array.from(name), compiled.dot)) {
+        if (!root && matchWildcard(node, name, compiled.dot)) {
           explicit.add(state + 1)
         }
         break
@@ -525,14 +625,34 @@ const canDescend = (compiled: Compiled, states: States): boolean => {
   return false
 }
 
-const needsDirectory = (compiled: Compiled, states: States): boolean => {
-  for (const state of states) {
-    const node = compiled.nodes[state]
-    if (node._tag === "End" && node.directoryOnly) {
-      return true
+// `step` and `union` over bitmasks; a `**` node's successor is the next bit
+// `explicit` leaves out states reached by a `**` consuming the name
+const stepMasks = (
+  compiled: Compiled,
+  masks: Masks,
+  states: number,
+  name: string,
+  root: boolean,
+  explicit = false
+): number => {
+  let next = !explicit && !root && name !== "." && name !== ".." && (compiled.dot || !name.startsWith("."))
+    ? states & masks.globstar
+    : 0
+  // the remaining states are `Literal` and `Wildcard` nodes
+  let segments = states & ~(masks.globstar | masks.end)
+  while (segments !== 0) {
+    const bit = segments & -segments
+    segments ^= bit
+    const node = compiled.nodes[31 - Math.clz32(bit)]
+    if (
+      node._tag === "Literal"
+        ? node.value === name
+        : node._tag === "Wildcard" && !root && matchWildcard(node, name, compiled.dot)
+    ) {
+      next |= bit << 1
     }
   }
-  return false
+  return next | ((next & masks.globstar) << 1)
 }
 
 /** @internal */
@@ -540,16 +660,151 @@ export const match = (compiled: Compiled, path: string): boolean => {
   if (path === "" || isUnc(path)) {
     return false
   }
-  const { directory, segments } = normalize(path.split("/"))
-  let states = compiled.initial
-  for (const name of segments) {
-    states = union(step(compiled, states, name))
-    if (states.size === 0) {
-      return false
+  const { masks } = compiled
+  if (masks === undefined) {
+    const { directory, segments } = normalize(path.split("/"))
+    let states = compiled.initial
+    for (const name of segments) {
+      states = union(step(compiled, states, name))
+      if (states.size === 0) {
+        return false
+      }
+    }
+    return accepts(compiled, states, directory)
+  }
+  // The same segments as `normalize(path.split("/"))`, without the arrays
+  let states = masks.initial
+  let stepped = false
+  let start = 0
+  let end = path.indexOf("/")
+  if (end === 0 || (end === 2 && drive.test(path))) {
+    states = stepMasks(compiled, masks, states, path.slice(0, end === 0 ? 0 : 3), true)
+    stepped = true
+    start = end + 1
+    end = path.indexOf("/", start)
+  }
+  let directory = false
+  let dotted = false
+  while (states !== 0) {
+    const name = end === -1 ? path.slice(start) : path.slice(start, end)
+    if (name === "" || name === ".") {
+      dotted ||= name === "."
+      directory = end === -1 && stepped
+    } else {
+      states = stepMasks(compiled, masks, states, name, false)
+      stepped = true
+      directory = false
+    }
+    if (end === -1) {
+      break
+    }
+    start = end + 1
+    end = path.indexOf("/", start)
+  }
+  if (!stepped && dotted) {
+    states = stepMasks(compiled, masks, states, ".", false)
+  }
+  return (states & (directory ? masks.end : masks.endFile)) !== 0
+}
+
+// -----------------------------------------------------------------------------
+// path filter matchers
+// -----------------------------------------------------------------------------
+
+// The names a set of states can step through, when every live state is a
+// literal segment
+const literalNames = (compiled: Compiled, states: Iterable<number>): Array<string> | undefined => {
+  const names: Array<string> = []
+  for (const state of states) {
+    const node = compiled.nodes[state]
+    if (node._tag === "Literal") {
+      names.push(node.value)
+    } else if (node._tag !== "End") {
+      return undefined
     }
   }
-  return accepts(compiled, states, directory)
+  return names
 }
+
+const bits = function*(mask: number): Generator<number> {
+  while (mask !== 0) {
+    const bit = mask & -mask
+    mask ^= bit
+    yield 31 - Math.clz32(bit)
+  }
+}
+
+// Names stepped here come from canonical paths, so none is an absolute root
+const incremental = (compiled: Compiled): PathFilterEngine.Incremental<any> => {
+  const { masks } = compiled
+  if (masks !== undefined) {
+    return {
+      initial: masks.initial,
+      step: (states: number, name: string) => stepMasks(compiled, masks, states, name, false),
+      stepExplicit: (states: number, name: string) => stepMasks(compiled, masks, states, name, false, true),
+      accepts: (states: number, directory: boolean) => (states & (directory ? masks.end : masks.endFile)) !== 0,
+      matchesBelow: (states: number) => (states & ~masks.end) !== 0,
+      literals: (states: number) => literalNames(compiled, bits(states)),
+      directory: masks.end !== masks.endFile
+    }
+  }
+  return {
+    initial: compiled.initial,
+    step: (states: States, name: string) => union(step(compiled, states, name)),
+    stepExplicit: (states: States, name: string) => step(compiled, states, name).explicit,
+    accepts: (states: States, directory: boolean) => accepts(compiled, states, directory),
+    matchesBelow: (states: States) => canDescend(compiled, states),
+    literals: (states: States) => literalNames(compiled, states),
+    directory: compiled.nodes.some((node) => node._tag === "End" && node.directoryOnly)
+  }
+}
+
+/**
+ * A `PathMatcher` backed by an automaton, which a filter steps one segment
+ * at a time and whose `matchesBelow` answers from the live states.
+ *
+ * @internal
+ */
+export const pathMatcher = (compiled: Compiled): PathFilter.PathMatcher => {
+  const machine = incremental(compiled)
+  const run = (path: string): { readonly state: unknown; readonly empty: boolean } => {
+    let state = machine.initial
+    let empty = true
+    for (const name of path.split("/")) {
+      if (name !== "" && name !== ".") {
+        state = machine.step(state, name)
+        empty = false
+      }
+    }
+    return { state, empty }
+  }
+  return PathFilterEngine.register({
+    match: (path: string, directory: boolean) => {
+      const { empty, state } = run(path)
+      return !empty && machine.accepts(state, directory)
+    },
+    matchesBelow: (directory: string) => machine.matchesBelow(run(directory).state)
+  }, machine)
+}
+
+/**
+ * Whether every brace expansion of `pattern` is relative, so that it names one
+ * path segment per entry below the root.
+ *
+ * @internal
+ */
+export const isRelativePattern = (pattern: string): boolean => namesSegments(pattern, false)
+
+// Whether no brace expansion has a `..` segment or an escaped `/`, and unless
+// `absolute` is allowed, none is absolute
+const namesSegments = (pattern: string, absolute: boolean): boolean =>
+  expandBraces(pattern).every((expanded) =>
+    (absolute || !isAbsolute(expanded)) &&
+    splitSegments(expanded).every((segment) => {
+      const decoded = segment.replace(/\\(.)/gsu, "$1")
+      return decoded !== ".." && !decoded.includes("/")
+    })
+  )
 
 // -----------------------------------------------------------------------------
 // file system walk
@@ -570,42 +825,113 @@ const isIgnorable = (error: PlatformError): boolean => isMissing(error) || error
 // Node and Deno report `readLink` on a path that is not a link as "Unknown"
 const isNotLink = (error: PlatformError): boolean => isIgnorable(error) || error.reason._tag === "Unknown"
 
+const DIRECTORY_CONCURRENCY = 16
+
 const byName = Order.mapInput(Order.String, (entry: FileSystem.DirectoryEntry) => entry.name)
 
 /** @internal */
 export const make = (
-  fs: Pick<FileSystem.FileSystem, "readDirectoryEntries" | "stat" | "readLink">
+  fs: Pick<FileSystem.FileSystem, "readDirectoryEntries" | "stat" | "readLink">,
+  filters: Pick<typeof PathFilter, "fromInput" | "include" | "select">
 ): FileSystem.FileSystem["glob"] =>
-(pattern, options) => walk(fs, compile([pattern], options?.dot ?? false), options)
+(input, options) => {
+  // Convert once per call, so running the effect again does not consume a
+  // one-shot iterable again. Invalid patterns are defects of the effect.
+  let filter: PathFilter.PathFilter
+  let absolute: AbsolutePattern | undefined
+  try {
+    absolute = compileAbsolute(input)
+    filter = absolute === undefined
+      ? filters.fromInput(input)
+      : filters.select([filters.include(absolute.matcher)])
+  } catch (error) {
+    return Effect.die(error)
+  }
+  if (absolute === undefined) {
+    return walk(fs, filter, options?.root ?? "")
+  }
+  const { includesRoot, root } = absolute
+  const paths = Effect.map(walk(fs, filter, root), Arr.map((path) => join(root, path)))
+  if (!includesRoot) {
+    return paths
+  }
+  // The walk never returns its own root, so look the filesystem root up
+  return Effect.zipWith(
+    fs.stat(root).pipe(
+      Effect.as(true),
+      Effect.catchIf(isMissing, () => Effect.succeed(false))
+    ),
+    paths,
+    (exists, paths) => exists ? [root, ...paths] : paths
+  )
+}
 
-// Named directories (the root and those reached only through leading literal
-// segments) must be readable; unreadable wildcard-reached ones are skipped.
+interface AbsolutePattern {
+  /** The filesystem root the pattern starts at, `/` or a drive such as `C:/`. */
+  readonly root: string
+  /** The pattern below `root`. */
+  readonly matcher: PathFilter.PathMatcher
+  /** Whether the pattern matches `root` itself, as `/` and `/**` do. */
+  readonly includesRoot: boolean
+}
+
+// A single positive absolute string pattern keeps its meaning from before
+// `glob` took filters: it is compiled whole, so braces and normalization work
+// as for `Glob`, then stepped past its filesystem root to select the paths
+// below. Every other input is relative to `root`; UNC patterns stay defects.
+const compileAbsolute = (input: PathFilter.Input): AbsolutePattern | undefined => {
+  if (typeof input !== "string" || !isAbsolute(input) || isUnc(input)) {
+    return undefined
+  }
+  // as for filter rules, except that the pattern is absolute
+  if (!namesSegments(input, true)) {
+    throw new Error(`FileSystem.glob patterns must not contain ".." segments or escaped "/": ${input}`)
+  }
+  const root = input.startsWith("/") ? "/" : input.slice(0, 3)
+  const compiled = compile([input], false)
+  // only the pattern's root literal matches a root name
+  const states = union(step(compiled, compiled.initial, root === "/" ? "" : root))
+  return {
+    root,
+    matcher: pathMatcher(fromNodes(compiled.nodes, new Set(states), false)),
+    includesRoot: accepts(compiled, states, true)
+  }
+}
+
+// The child names to probe, from any filter the paths must pass, or
+// `undefined` to list the directory
+const candidatesOf = (belows: ReadonlyArray<PathFilterEngine.Below>): ReadonlyArray<string> | undefined => {
+  for (const below of belows) {
+    if (below.candidates !== undefined) {
+      return below.candidates
+    }
+  }
+  return undefined
+}
+
+// Named directories (the root and those reached only through probed literal
+// names) must be readable; unreadable listed-into ones are skipped.
 const walk = Effect.fnUntraced(function*(
   fs: Pick<FileSystem.FileSystem, "readDirectoryEntries" | "stat" | "readLink">,
-  compiled: Compiled,
-  options?: {
-    readonly root?: string | undefined
-    readonly exclude?: ReadonlyArray<string> | undefined
-  }
+  filter: PathFilter.PathFilter,
+  root: string
 ): Effect.fn.Return<Array<string>, PlatformError> {
-  if (compiled.initial.size === 0) {
+  // a path must pass the filter and each of its restrictions
+  const evaluators = PathFilterEngine.leaves(filter).map(PathFilterEngine.evaluator)
+  const roots = evaluators.map((evaluator) => evaluator.root)
+  if (roots.some((below) => below.prune)) {
     return []
   }
-  const root = options?.root ?? ""
-  const excludes = compile(options?.exclude ?? [], true)
-  const excludeNeedsDirectory = excludes.nodes.some((node) => node._tag === "End" && node.directoryOnly)
+  const needsDirectory = evaluators.some((evaluator) => evaluator.needsDirectory)
 
-  const toFsPath = (relative: string): string =>
-    isAbsolute(relative) ? relative : relative === "" ? (root === "" ? "." : root) : join(root, relative)
+  const toFsPath = (relative: string): string => relative === "" ? (root === "" ? "." : root) : join(root, relative)
 
-  // Listings never contain `.`, `..`, or the root of an absolute pattern
-  const isUnlisted = (value: string): boolean => value === "." || value === ".." || isRoot(value)
-
-  // Keep broken links so literal probes agree with directory listings.
+  // Keep broken links so literal probes agree with directory listings. `stat`
+  // follows links, so report a directory link as a link: a candidate may come
+  // from a restriction while the selection reached the name through `**`.
   const probe = (
     parent: string,
-    name: string,
-    named: boolean
+    name: string
   ): Effect.Effect<FileSystem.DirectoryEntry | undefined, PlatformError> => {
     const path = toFsPath(join(parent, name))
     return fs.stat(path).pipe(
@@ -615,108 +941,165 @@ const walk = Effect.fnUntraced(function*(
           Effect.as("SymbolicLink" as const),
           Effect.catchIf(isNotLink, () => Effect.succeed(undefined))
         )),
-      Effect.catchIf(named ? isMissing : isIgnorable, () => Effect.succeed(undefined)),
+      Effect.catchIf(isMissing, () => Effect.succeed(undefined)),
+      Effect.flatMap((type) =>
+        type === "Directory"
+          ? fs.readLink(path).pipe(
+            Effect.as("SymbolicLink" as const),
+            Effect.catchIf(isNotLink, () => Effect.succeed(type))
+          )
+          : Effect.succeed(type)
+      ),
       Effect.map((type) => type === undefined ? undefined : { name, type })
     )
   }
 
-  // Probe leading literals without requiring permission to list their parent.
+  // Probe the candidate names of a named directory without requiring
+  // permission to list it; list every other directory.
   const entries = (
     relative: string,
-    states: States,
+    candidates: ReadonlyArray<string> | undefined,
     named: boolean
-  ): Effect.Effect<{ readonly entries: Array<FileSystem.DirectoryEntry>; readonly named: boolean }, PlatformError> => {
-    const literals = new Set<string>()
-    let listed = !named
-    for (const state of states) {
-      const node = compiled.nodes[state]
-      if (node._tag === "Literal") {
-        literals.add(node.value)
-      } else if (node._tag !== "End") {
-        listed = true
-      }
-    }
-    const probed = listed ? [...literals].filter(isUnlisted) : [...literals]
-    return Effect.zipWith(
-      listed
-        ? Effect.catchIf(
+  ): Effect.Effect<{ readonly entries: Array<FileSystem.DirectoryEntry>; readonly named: boolean }, PlatformError> =>
+    named && candidates !== undefined
+      ? Effect.map(
+        Effect.forEach(new Set(candidates), (name) => probe(relative, name), { concurrency: 16 }),
+        (found) => ({ entries: Arr.sort(found.filter(Predicate.isNotUndefined), byName), named: true })
+      )
+      : Effect.map(
+        Effect.catchIf(
           fs.readDirectoryEntries(toFsPath(relative)),
           named ? isMissing : isIgnorable,
           () => Effect.succeed([])
-        )
-        : Effect.succeed([]),
-      Effect.forEach(probed, (name) => probe(relative, name, named), { concurrency: 16 }),
-      (listing, found) => ({
-        entries: Arr.sort([...listing, ...found.filter(Predicate.isNotUndefined)], byName),
-        named: named && !listed
-      })
-    )
-  }
+        ),
+        (listing) => ({ entries: Arr.sort(listing, byName), named: false })
+      )
 
   interface Child {
     readonly relative: string
     readonly accepted: boolean
-    readonly excluded: States
-    readonly next: States | undefined
+    readonly states: ReadonlyArray<PathFilterEngine.State>
+    readonly descend: boolean
+    readonly candidates: ReadonlyArray<string> | undefined
   }
 
-  const visit = Effect.fnUntraced(function*(
+  // Synchronous unless the entry type must be resolved through `stat` / `readLink`
+  const visit = (
     { name, type }: FileSystem.DirectoryEntry,
     parent: string,
-    states: States,
-    excluded: States
-  ): Effect.fn.Return<Child | undefined, PlatformError> {
-    const result = step(compiled, states, name)
-    const next = union(result)
-    if (next.size === 0) {
-      return undefined
-    }
+    states: ReadonlyArray<PathFilterEngine.State>
+  ): Child | undefined | Effect.Effect<Child | undefined, PlatformError> => {
     const relative = join(parent, name)
-    const nextExcluded = union(step(excludes, excluded, name))
-    const descend = canDescend(compiled, next)
-    const isDirectory = !descend && !needsDirectory(compiled, next) && !excludeNeedsDirectory
-      ? false
-      : type !== "Unknown" && type !== "SymbolicLink"
-      ? type === "Directory"
-      : yield* fs.stat(toFsPath(relative)).pipe(
-        Effect.map((info) => info.type === "Directory"),
-        Effect.catchIf(isIgnorable, () => Effect.succeed(false))
-      )
-    const accepted = accepts(compiled, next, isDirectory)
-    if ((!accepted && (!isDirectory || !descend)) || accepts(excludes, nextExcluded, isDirectory)) {
-      return undefined
+    // `own` is the entry's own type: a link is never a directory to the rules
+    const step = (own: boolean, link: boolean) =>
+      evaluators.map((evaluator, i) => evaluator.step(states[i], name, own, link))
+    const child = (visits: ReadonlyArray<PathFilterEngine.Visit>, isDirectory: boolean, link: boolean) => {
+      const accepted = visits.every((visit) => !visit.excluded)
+      // A link is only followed for a rule that reached it explicitly
+      const descend = isDirectory && visits.every((visit) => !visit.prune) &&
+        (!link || visits.some((visit) => visit.reached))
+      if (!accepted && !descend) {
+        return undefined
+      }
+      return {
+        relative,
+        accepted,
+        states: visits.map((visit) => visit.state),
+        descend,
+        candidates: descend ? candidatesOf(visits) : undefined
+      }
     }
-    const child = (next: States | undefined): Child => ({ relative, accepted, excluded: nextExcluded, next })
-    if (!isDirectory || !descend) {
-      return child(undefined)
+    if (type === "Directory" || type === "File") {
+      return child(step(type === "Directory", false), type === "Directory", false)
     }
-    if (result.globstar.size === 0) {
-      return child(next)
+    if (!needsDirectory) {
+      // Without directory rules the type only matters for descending
+      const visits = step(false, false)
+      if (visits.some((visit) => visit.prune)) {
+        return child(visits, false, false)
+      }
     }
-    // Follow symlinks only through explicit segments, not `**`.
-    const followed = canDescend(compiled, result.explicit) ? result.explicit : undefined
-    if (type !== "Unknown") {
-      return child(type === "SymbolicLink" ? followed : next)
-    }
-    return yield* fs.readLink(toFsPath(relative)).pipe(
-      Effect.as(child(followed)),
-      Effect.catchIf(isNotLink, () => Effect.succeed(child(next)))
+    const path = toFsPath(relative)
+    return fs.stat(path).pipe(
+      Effect.map((info) => info.type === "Directory"),
+      Effect.catchIf(isIgnorable, () => Effect.succeed(false)),
+      Effect.flatMap((isDirectory) => {
+        if (!isDirectory) {
+          return Effect.succeed(child(step(false, false), false, false))
+        }
+        if (type === "SymbolicLink") {
+          return Effect.succeed(child(step(false, true), true, true))
+        }
+        return fs.readLink(path).pipe(
+          Effect.as(child(step(false, true), true, true)),
+          Effect.catchIf(isNotLink, () => Effect.succeed(child(step(true, false), true, false)))
+        )
+      })
     )
-  })
+  }
+
+  // Walk subdirectories in forked fibers while slots are free and inline
+  // otherwise, bounding directory reads in flight across the whole walk. A
+  // forked walk reports its failure through `failed` so the whole walk ends
+  // promptly even while its parent is walking another subdirectory inline.
+  // Once the root walk is finishing, forked walks only exit because it
+  // interrupts them.
+  let slots = DIRECTORY_CONCURRENCY
+  let finishing = false
+  const failed = Deferred.makeUnsafe<never, PlatformError>()
+  const fork = (walk: Effect.Effect<Array<string>, PlatformError>) =>
+    walk.pipe(
+      Effect.onError((cause) =>
+        Effect.sync(() => {
+          if (!finishing) {
+            Deferred.doneUnsafe(failed, Effect.failCause(cause))
+          }
+        })
+      ),
+      Effect.ensuring(Effect.sync(() => {
+        slots++
+      })),
+      Effect.forkChild
+    )
 
   const directory = Effect.fnUntraced(function*(
     relative: string,
-    states: States,
-    excluded: States,
-    named: boolean,
-    out: Array<string>
-  ): Effect.fn.Return<void, PlatformError> {
-    const listing = yield* entries(relative, states, named)
-    const children = yield* Effect.forEach(
-      listing.entries,
-      (entry) => visit(entry, relative, states, excluded),
-      { concurrency: 16 }
-    )
+    states: ReadonlyArray<PathFilterEngine.State>,
+    candidates: ReadonlyArray<string> | undefined,
+    named: boolean
+  ): Effect.fn.Return<Array<string>, PlatformError> {
+    const listing = yield* entries(relative, candidates, named)
+    const children: Array<Child | undefined> = []
+    const pending: Array<Effect.Effect<void, PlatformError>> = []
+    for (const entry of listing.entries) {
+      const child = visit(entry, relative, states)
+      if (Effect.isEffect(child)) {
+        const index = children.push(undefined) - 1
+        pending.push(Effect.map(child, (child) => {
+          children[index] = child
+        }))
+      } else {
+        children.push(child)
+      }
+    }
+    if (pending.length > 0) {
+      yield* Effect.all(pending, { concurrency: 16, discard: true })
+    }
+    const subtrees: Array<Effect.Effect<Array<string>, PlatformError>> = []
+    for (const child of children) {
+      if (child?.descend) {
+        const walk = directory(child.relative, child.states, child.candidates, listing.named)
+        if (slots > 0) {
+          slots--
+          subtrees.push(Fiber.join(yield* fork(walk)))
+        } else {
+          subtrees.push(Effect.succeed(yield* walk))
+        }
+      }
+    }
+    // Splice subtrees back in listing order
+    const out: Array<string> = []
+    let index = 0
     for (const child of children) {
       if (child === undefined) {
         continue
@@ -724,13 +1107,23 @@ const walk = Effect.fnUntraced(function*(
       if (child.accepted) {
         out.push(child.relative)
       }
-      if (child.next !== undefined) {
-        yield* directory(child.relative, child.next, child.excluded, listing.named, out)
+      if (child.descend) {
+        for (const path of yield* subtrees[index++]) {
+          out.push(path)
+        }
       }
     }
+    return out
   })
 
-  const out: Array<string> = []
-  yield* directory("", compiled.initial, excludes.initial, true, out)
-  return out
+  // The losing walk is interrupted along with every fiber it forked
+  return yield* Effect.raceFirst(
+    Effect.ensuring(
+      directory("", evaluators.map((evaluator) => evaluator.initial), candidatesOf(roots), true),
+      Effect.sync(() => {
+        finishing = true
+      })
+    ),
+    Deferred.await(failed)
+  )
 })

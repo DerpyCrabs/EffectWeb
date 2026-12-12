@@ -500,8 +500,7 @@ describe("SqlRunnerStorage", () => {
       )
     }, 60_000)
 
-    it.effect("acquires cleanly after a runner without shards leaves its lock connection idle", () => {
-      const shardLockExpiration = lockOperationInterval * 3
+    it.effect("acquires cleanly after the server ends the lock session of a runner without shards", () => {
       const logs: Array<string> = []
       const logger = Logger.make((options) => {
         if (options.logLevel !== "Debug" && options.logLevel !== "Trace") {
@@ -509,6 +508,7 @@ describe("SqlRunnerStorage", () => {
         }
       })
       return Effect.gen(function*() {
+        const sql = yield* SqlClient.SqlClient
         const storage = yield* SqlRunnerStorage.make({ prefix: "cluster" })
         const runner = Runner.make({
           address: runnerAddress1,
@@ -518,13 +518,11 @@ describe("SqlRunnerStorage", () => {
         const shard = ShardId.make("default", 1)
 
         yield* storage.register(runner, true)
-        // Without shards, only the liveness probe runs, and it uses the shared
-        // pool, so the lock connection stays idle past shardLockExpiration.
-        const idleUntil = (yield* Clock.currentTimeMillis) + shardLockExpiration * 1.5
-        while ((yield* Clock.currentTimeMillis) < idleUntil) {
-          expect(yield* storage.refresh(runnerAddress1, [])).toEqual([])
-          yield* Effect.sleep(lockOperationInterval)
-        }
+        // Stands in for idle_session_timeout ending the idle lock session.
+        // Every other session on this database is the lock session.
+        const terminated = yield* sql`SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+          WHERE datname = current_database() AND pid <> pg_backend_pid()`.values
+        expect(terminated).toEqual([[true]])
 
         expect(yield* storage.acquire(runnerAddress1, [shard])).toEqual([shard])
         expect(yield* storage.refresh(runnerAddress1, [shard])).toEqual([shard])
@@ -534,7 +532,7 @@ describe("SqlRunnerStorage", () => {
         // Release the advisory-lock connections before the PostgreSQL layer.
         Effect.scoped,
         Effect.provide(PgContainer.layerClientDatabase),
-        Effect.provide(ShardingConfig.layer({ shardLockExpiration })),
+        Effect.provide(ShardingConfig.layer()),
         Effect.provide(Logger.layer([logger])),
         TestClock.withLive
       )
@@ -687,12 +685,13 @@ describe("SqlRunnerStorage", () => {
       60_000
     )
   })
-  ;([
+  const backends: ReadonlyArray<readonly [string, Layer.Layer<SqlClient.SqlClient>]> = [
     ["pg", Layer.orDie(PgContainer.layerClient)],
     ["mysql", Layer.orDie(MysqlContainer.layerClient)],
     ["vitess", Layer.orDie(MysqlContainer.layerClientVitess)],
     ["sqlite", Layer.orDie(SqliteLayer)]
-  ] as const).flatMap(([label, layer]) =>
+  ]
+  backends.flatMap(([label, layer]) =>
     [
       [label, StorageLayer.pipe(Layer.provideMerge(layer), Layer.provide(ShardingConfig.layer()))],
       [
@@ -821,6 +820,36 @@ describe("SqlRunnerStorage", () => {
             expect(yield* sql`SELECT machine_id, address, runner, healthy FROM legacy_runners`).toEqual(rows)
             expect(yield* sql`SELECT * FROM legacy_locks`).toEqual([])
           }))
+      }
+
+      if (label === "vitess") {
+        it.effect(
+          "refreshes and releases idle advisory sessions under concurrent load",
+          () =>
+            Effect.forEach(Array.from({ length: 8 }, (_, i) => i), (i) =>
+              Effect.gen(function*() {
+                const storage = yield* SqlRunnerStorage.make({ prefix: `idle_load_${i}` })
+                for (let round = 0; round < 10; round++) {
+                  const shard = ShardId.make("default", round + 1)
+                  assert.deepStrictEqual(yield* storage.acquire(runnerAddress1, [shard]), [shard])
+                  // Cross vtgate's lock-heartbeat interval, not MySQL's wait_timeout
+                  // (which vtgate ignores). Each session is used sequentially.
+                  yield* Effect.sleep(5100)
+                  // Alternate the first operation after idling: refreshing first
+                  // covers the runner heartbeat without warming every release.
+                  if (round % 2 === 0) {
+                    assert.deepStrictEqual(yield* storage.refresh(runnerAddress1, [shard]), [shard])
+                  }
+                  yield* storage.release(runnerAddress1, shard)
+                  assert.deepStrictEqual(yield* storage.refresh(runnerAddress1, [shard]), [])
+                  yield* storage.releaseAll(runnerAddress1)
+                }
+              }).pipe(Effect.scoped), { concurrency: "unbounded" }).pipe(
+                Effect.provide(ShardingConfig.layer()),
+                TestClock.withLive
+              ),
+          120_000
+        )
       }
 
       if (label === "mysql" || label === "vitess") {

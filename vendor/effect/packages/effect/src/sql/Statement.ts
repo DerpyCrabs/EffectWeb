@@ -20,6 +20,7 @@ import type * as Fiber from "../Fiber.ts"
 import { constUndefined } from "../Function.ts"
 import * as internalEffect from "../internal/effect.ts"
 import * as InternalRecord from "../internal/record.ts"
+import { recordConnectionWait, waitClock } from "../internal/sql.ts"
 import { hasProperty } from "../Predicate.ts"
 import { TracerTimingEnabled } from "../References.ts"
 import * as Stream from "../Stream.ts"
@@ -27,7 +28,41 @@ import * as Tracer from "../Tracer.ts"
 import type { Acquirer, Borrower, Connection, Row } from "./SqlConnection.ts"
 import type { SqlError } from "./SqlError.ts"
 
-const FragmentTypeId = "~effect/sql/Statement/Fragment"
+/**
+ * Runtime type identifier for SQL `Fragment` values.
+ *
+ * @stability unstable
+ * @category Type ID
+ * @since 4.1.1
+ */
+export const FragmentTypeId: unique symbol = Symbol.for("~effect/sql/Statement/Fragment")
+
+/**
+ * Type of the unique symbol used to brand SQL `Fragment` values.
+ *
+ * @stability unstable
+ * @category Type ID
+ * @since 4.1.1
+ */
+export type FragmentTypeId = typeof FragmentTypeId
+
+/**
+ * Runtime type identifier for SQL `Segment` values.
+ *
+ * @stability unstable
+ * @category Type ID
+ * @since 4.1.1
+ */
+export const SegmentTypeId: unique symbol = Symbol.for("~effect/sql/Statement/Segment")
+
+/**
+ * Type of the unique symbol used to brand SQL `Segment` values.
+ *
+ * @stability unstable
+ * @category Type ID
+ * @since 4.1.1
+ */
+export type SegmentTypeId = typeof SegmentTypeId
 
 /**
  * Composable SQL fragment represented as low-level segments that can be
@@ -38,7 +73,7 @@ const FragmentTypeId = "~effect/sql/Statement/Fragment"
  * @since 4.0.0
  */
 export interface Fragment {
-  readonly [FragmentTypeId]: typeof FragmentTypeId
+  readonly [FragmentTypeId]: FragmentTypeId
   readonly segments: ReadonlyArray<Segment>
 }
 
@@ -120,12 +155,45 @@ export const CurrentTransformer = Context.Reference<Transformer | undefined>("ef
  * waited for a connection as `db.client.connection.wait_time_ms`. Defaults to
  * `false`; ignored when tracing is disabled.
  *
+ * **Details**
+ *
+ * A top-level transaction also records how long it waited for its
+ * connection on its `sql.transaction` span.
+ *
  * @stability unstable
  * @category services
  * @since 4.0.0
  */
 export const SpanPropagationEnabled = Context.Reference<boolean>("effect/sql/SpanPropagationEnabled", {
   defaultValue: () => false
+})
+
+/**
+ * Context reference for generating the span name used for SQL statement spans.
+ *
+ * **Details**
+ *
+ * Defaults to {@link spanName}. Resolved when each statement runs, leaving
+ * span attributes such as `db.namespace` and `server.address` unchanged.
+ *
+ * **Example** (Using a stable statement span name)
+ *
+ * ```ts
+ * import { Effect } from "effect"
+ * import { Statement } from "effect/sql"
+ *
+ * const withStableSpanName = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+ *   Effect.provideService(effect, Statement.SpanNameGenerator, () => "sql.execute")
+ * ```
+ *
+ * @stability unstable
+ * @category services
+ * @since 4.1.7
+ */
+export const SpanNameGenerator = Context.Reference<
+  (spanAttributes: ReadonlyArray<readonly [string, unknown]>) => string
+>("effect/sql/Statement/SpanNameGenerator", {
+  defaultValue: () => spanName
 })
 
 /**
@@ -147,7 +215,7 @@ export const isFragment = (u: unknown): u is Fragment => hasProperty(u, Fragment
 export const isCustom = <A extends Custom<any, any, any, any>>(
   kind: A["kind"]
 ) =>
-(u: unknown): u is A => hasProperty(u, "_tag") && u._tag === "Custom" && (u as any).kind === kind
+(u: unknown): u is A => isSegment(u) && u._tag === "Custom" && u.kind === kind
 
 /**
  * Union of low-level segment types that make up a SQL `Fragment`.
@@ -175,6 +243,7 @@ export type Segment =
  * @since 4.0.0
  */
 export interface Literal {
+  readonly [SegmentTypeId]: SegmentTypeId
   readonly _tag: "Literal"
   readonly value: string
   readonly params?: ReadonlyArray<unknown> | undefined
@@ -189,6 +258,7 @@ export interface Literal {
  * @since 4.0.0
  */
 export const literal = (value: string, params?: ReadonlyArray<unknown> | undefined): Literal => ({
+  [SegmentTypeId]: SegmentTypeId,
   _tag: "Literal",
   value,
   params
@@ -202,6 +272,7 @@ export const literal = (value: string, params?: ReadonlyArray<unknown> | undefin
  * @since 4.0.0
  */
 export interface Identifier {
+  readonly [SegmentTypeId]: SegmentTypeId
   readonly _tag: "Identifier"
   readonly value: string
 }
@@ -215,6 +286,7 @@ export interface Identifier {
  * @since 4.0.0
  */
 export const identifier = (value: string): Identifier => ({
+  [SegmentTypeId]: SegmentTypeId,
   _tag: "Identifier",
   value
 })
@@ -228,6 +300,7 @@ export const identifier = (value: string): Identifier => ({
  * @since 4.0.0
  */
 export interface Parameter {
+  readonly [SegmentTypeId]: SegmentTypeId
   readonly _tag: "Parameter"
   readonly value: unknown
 }
@@ -240,6 +313,7 @@ export interface Parameter {
  * @since 4.0.0
  */
 export const parameter = (value: unknown): Parameter => ({
+  [SegmentTypeId]: SegmentTypeId,
   _tag: "Parameter",
   value
 })
@@ -253,6 +327,7 @@ export const parameter = (value: unknown): Parameter => ({
  * @since 4.0.0
  */
 export interface ArrayHelper {
+  readonly [SegmentTypeId]: SegmentTypeId
   readonly _tag: "ArrayHelper"
   readonly value: ReadonlyArray<unknown | Fragment>
 }
@@ -265,6 +340,7 @@ export interface ArrayHelper {
  * @since 4.0.0
  */
 export const arrayHelper = (value: ReadonlyArray<unknown | Fragment>): ArrayHelper => ({
+  [SegmentTypeId]: SegmentTypeId,
   _tag: "ArrayHelper",
   value
 })
@@ -278,6 +354,7 @@ export const arrayHelper = (value: ReadonlyArray<unknown | Fragment>): ArrayHelp
  * @since 4.0.0
  */
 export interface RecordInsertHelper {
+  readonly [SegmentTypeId]: SegmentTypeId
   readonly _tag: "RecordInsertHelper"
   readonly value: Arr.NonEmptyReadonlyArray<Record<string, unknown>>
   /**
@@ -288,6 +365,7 @@ export interface RecordInsertHelper {
 }
 
 const RecordInsertHelperProto = {
+  [SegmentTypeId]: SegmentTypeId,
   _tag: "RecordInsertHelper" as const,
   returning(this: RecordInsertHelper, sql: string | Identifier | Fragment) {
     const self = Object.create(Object.getPrototypeOf(this))
@@ -322,6 +400,7 @@ export const recordInsertHelper = (
  * @since 4.0.0
  */
 export interface RecordUpdateHelper {
+  readonly [SegmentTypeId]: SegmentTypeId
   readonly _tag: "RecordUpdateHelper"
   readonly value: Arr.NonEmptyReadonlyArray<Record<string, unknown>>
   readonly alias: string
@@ -364,6 +443,7 @@ export const recordUpdateHelper = (
  * @since 4.0.0
  */
 export interface RecordUpdateHelperSingle {
+  readonly [SegmentTypeId]: SegmentTypeId
   readonly _tag: "RecordUpdateHelperSingle"
   readonly value: Record<string, unknown>
   readonly omit: ReadonlyArray<string>
@@ -411,6 +491,7 @@ export interface Custom<
   B = void,
   C = void
 > {
+  readonly [SegmentTypeId]: SegmentTypeId
   readonly _tag: "Custom"
   readonly kind: T
   readonly paramA: A
@@ -433,7 +514,7 @@ export const custom = <C extends Custom<any, any, any, any>>(
   paramA: C["paramA"],
   paramB: C["paramB"],
   paramC: C["paramC"]
-): C => ({ _tag: "Custom", kind, paramA, paramB, paramC } as C)
+): C => ({ [SegmentTypeId]: SegmentTypeId, _tag: "Custom", kind, paramA, paramB, paramC } as C)
 
 /**
  * Names the primitive value categories recognized by SQL statement helpers and
@@ -576,7 +657,7 @@ export interface Constructor {
 }
 
 /**
- * Creates a cached SQL statement constructor from a connection acquirer,
+ * Creates a SQL statement constructor from a connection acquirer,
  * compiler, tracing attributes, and optional row transformation function.
  *
  * @stability unstable
@@ -590,23 +671,19 @@ export const make = (
   transformRows: (<A extends object>(row: ReadonlyArray<A>) => ReadonlyArray<A>) | undefined,
   borrower?: Borrower | undefined
 ): Constructor => {
-  const cache = transformRows === undefined ? constructorCache.noTransforms : constructorCache.transforms
-  if (cache.has(acquirer)) {
-    return cache.get(acquirer)!
-  }
-  const self = Object.assign(
+  const self: Constructor = Object.assign(
     function sql(strings: unknown, ...args: Array<any>): any {
       if (typeof strings === "string") {
         return identifier(strings)
       } else if (Array.isArray(strings) && "raw" in strings) {
-        return statement(
+        return makeUnsafe(
+          templateSegments(strings as TemplateStringsArray, args),
           acquirer,
           compiler,
-          strings as TemplateStringsArray,
-          args,
           spanAttributes,
           transformRows,
-          borrower
+          borrower,
+          self
         )
       }
 
@@ -623,7 +700,8 @@ export const make = (
           compiler,
           spanAttributes,
           transformRows,
-          borrower
+          borrower,
+          self
         )
       },
       literal(sql: string) {
@@ -654,14 +732,7 @@ export const make = (
     }
   )
 
-  cache.set(acquirer, self)
-
   return self
-}
-
-const constructorCache = {
-  transforms: new WeakMap<Acquirer, Constructor>(),
-  noTransforms: new WeakMap<Acquirer, Constructor>()
 }
 
 /**
@@ -681,7 +752,10 @@ export const statement = <A = Row>(
   spanAttributes: ReadonlyArray<readonly [string, unknown]>,
   transformRows: (<A extends object>(row: ReadonlyArray<A>) => ReadonlyArray<A>) | undefined,
   borrower?: Borrower | undefined
-): Statement<A> => {
+): Statement<A> =>
+  makeUnsafe(templateSegments(strings, args), acquirer, compiler, spanAttributes, transformRows, borrower, undefined)
+
+const templateSegments = (strings: TemplateStringsArray, args: Array<any>): Array<Segment> => {
   const segments: Array<Segment> = strings[0].length > 0 ? [literal(strings[0])] : []
 
   for (let i = 0; i < args.length; i++) {
@@ -700,7 +774,7 @@ export const statement = <A = Row>(
     }
   }
 
-  return makeUnsafe(segments, acquirer, compiler, spanAttributes, transformRows, borrower)
+  return segments
 }
 
 /**
@@ -1339,8 +1413,9 @@ export const spanName = (spanAttributes: ReadonlyArray<readonly [string, unknown
 // internal
 
 const ATTR_DB_QUERY_TEXT = "db.query.text"
-const ATTR_DB_CLIENT_CONNECTION_WAIT_TIME = "db.client.connection.wait_time_ms"
 const ATTR_SQL_METHOD = "effect.sql.method"
+const ATTR_DB_OPERATION_NAME = "db.operation.name"
+const ATTR_DB_OPERATION_BATCH_SIZE = "db.operation.batch.size"
 
 // the last value wins, matching the order the attributes are applied to spans
 const spanAttribute = (spanAttributes: ReadonlyArray<readonly [string, unknown]>, key: string): unknown => {
@@ -1361,6 +1436,7 @@ interface StatementImpl<A> extends Statement<A> {
   readonly spanAttributes: ReadonlyArray<readonly [string, unknown]>
   readonly transformRows: (<A extends object>(row: ReadonlyArray<A>) => ReadonlyArray<A>) | undefined
   readonly borrower: Borrower | undefined
+  readonly sql: Constructor | undefined
 
   withConnection<XA, E>(
     operation: string,
@@ -1389,7 +1465,8 @@ const makeUnsafe = <A = Row>(
   compiler: Compiler,
   spanAttributes: ReadonlyArray<readonly [string, unknown]>,
   transformRows: (<A extends object>(row: ReadonlyArray<A>) => ReadonlyArray<A>) | undefined,
-  borrower: Borrower | undefined
+  borrower: Borrower | undefined,
+  sql: Constructor | undefined
 ): StatementImpl<A> => {
   const self = Object.create(StatementProto)
   self.segments = segments
@@ -1398,13 +1475,14 @@ const makeUnsafe = <A = Row>(
   self.spanAttributes = spanAttributes
   self.transformRows = transformRows
   self.borrower = borrower
+  self.sql = sql
   return self
 }
 
 // TODO: figure out why these diagnostics are emitted
 const StatementProto: Omit<
   StatementImpl<any>,
-  "segments" | "acquirer" | "compiler" | "spanAttributes" | "transformRows" | "borrower"
+  "segments" | "acquirer" | "compiler" | "spanAttributes" | "transformRows" | "borrower" | "sql"
 > = {
   [FragmentTypeId]: FragmentTypeId,
   withConnection<XA, E>(
@@ -1417,16 +1495,18 @@ const StatementProto: Omit<
     ) => Effect.Effect<XA, E>,
     withoutTransform = false
   ): Effect.Effect<XA, E | SqlError> {
-    return Effect.useSpan(
-      spanName(this.spanAttributes),
-      { kind: "client" },
-      (span) =>
-        this.withConnectionSpan(
-          operation,
-          f,
-          withoutTransform,
-          span
-        )
+    return Effect.withFiber((fiber) =>
+      Effect.useSpan(
+        fiber.getRef(SpanNameGenerator)(this.spanAttributes),
+        { kind: "client" },
+        (span) =>
+          this.withConnectionSpan(
+            operation,
+            f,
+            withoutTransform,
+            span
+          )
+      )
     )
   },
   withConnectionSpan<XA, E>(
@@ -1447,19 +1527,7 @@ const StatementProto: Omit<
       }
       span.attribute(ATTR_SQL_METHOD, operation)
       span.attribute(ATTR_DB_QUERY_TEXT, sql)
-      const propagate = fiber.cache.tracerEnabled && fiber.getRef(SpanPropagationEnabled)
-      const clock = propagate ? waitClock(fiber) : undefined
-      const run = clock === undefined
-        ? (connection: Connection) => f(connection, sql, params)
-        : (connection: Connection) =>
-          Effect.suspend(() => {
-            recordConnectionWait(span, clock)
-            return f(connection, sql, params)
-          })
-      const execute = this.borrower === undefined
-        ? Effect.scoped(Effect.flatMap(this.acquirer, run))
-        : this.borrower(run)
-      return propagate ? Effect.provideService(execute, Tracer.ParentSpan, span) : execute
+      return runOnConnection(fiber, span, this.acquirer, this.borrower, (connection) => f(connection, sql, params))
     })
   },
 
@@ -1482,7 +1550,9 @@ const StatementProto: Omit<
   get stream(): Stream.Stream<any, SqlError> {
     const self = this as StatementImpl<any>
     return Stream.unwrap(Effect.flatMap(
-      Effect.makeSpanScoped(spanName(self.spanAttributes), { kind: "client" }),
+      Effect.withFiber((fiber) =>
+        Effect.makeSpanScoped(fiber.getRef(SpanNameGenerator)(self.spanAttributes), { kind: "client" })
+      ),
       (span) =>
         withStatement(self, span, (statement, fiber) => {
           const [sql, params] = statement.compile()
@@ -1532,7 +1602,11 @@ const StatementProto: Omit<
   ...Effectable.Prototype<StatementImpl<any>>({
     label: "Statement",
     evaluate(fiber) {
-      const span = internalEffect.makeSpanUnsafe(fiber, spanName(this.spanAttributes), { kind: "client" })
+      const span = internalEffect.makeSpanUnsafe(
+        fiber,
+        fiber.getRef(SpanNameGenerator)(this.spanAttributes),
+        { kind: "client" }
+      )
       const clock = fiber.getRef(Clock)
       const timingEnabled = fiber.getRef(TracerTimingEnabled)
       return Effect.onExit(
@@ -1564,17 +1638,43 @@ const StatementProto: Omit<
   }
 }
 
-// Without span timing, the span has no start time to measure from.
-const waitClock = (fiber: Fiber.Fiber<unknown, unknown>): Clock | undefined =>
-  fiber.getRef(TracerTimingEnabled) ? fiber.getRef(Clock) : undefined
+/**
+ * Runs `f` on a connection from the borrower, or one acquired for the call.
+ * With span propagation on, the connection wait is recorded on `span` and
+ * driver spans are parented under it.
+ */
+const runOnConnection = <XA, E>(
+  fiber: Fiber.Fiber<unknown, unknown>,
+  span: Tracer.Span,
+  acquirer: Acquirer,
+  borrower: Borrower | undefined,
+  f: (connection: Connection) => Effect.Effect<XA, E>
+): Effect.Effect<XA, E | SqlError> => {
+  const propagate = fiber.cache.tracerEnabled && fiber.getRef(SpanPropagationEnabled)
+  // Measured from the span's start, so the wait also covers compiling the
+  // statement and any `CurrentTransformer` run first.
+  const clock = propagate ? waitClock(fiber) : undefined
+  const run = clock === undefined ? f : (connection: Connection) =>
+    Effect.suspend(() => {
+      recordConnectionWait(span, clock)
+      return f(connection)
+    })
+  const execute = borrower === undefined ? Effect.scoped(Effect.flatMap(acquirer, run)) : borrower(run)
+  return propagate ? Effect.provideService(execute, Tracer.ParentSpan, span) : execute
+}
 
-// Measured from the statement span's start to the connection hand-off, so it
-// also covers compiling the statement and any `CurrentTransformer` run first.
-const recordConnectionWait = (span: Tracer.Span, clock: Clock): void =>
-  span.attribute(
-    ATTR_DB_CLIENT_CONNECTION_WAIT_TIME,
-    Number(clock.currentTimeNanosUnsafe() - span.status.startTime) / 1e6
-  )
+const applyTransformer = <A>(
+  self: StatementImpl<A>,
+  transform: Transformer,
+  fiber: Fiber.Fiber<unknown, unknown>,
+  span: Tracer.Span
+): Effect.Effect<StatementImpl<A>> =>
+  transform(
+    self,
+    self.sql ?? make(self.acquirer, self.compiler, self.spanAttributes, self.transformRows, self.borrower),
+    fiber,
+    span
+  ) as Effect.Effect<StatementImpl<A>>
 
 const withStatement = <A, X, E, R>(
   self: StatementImpl<A>,
@@ -1586,35 +1686,61 @@ const withStatement = <A, X, E, R>(
     if (transform === undefined) {
       return f(self, fiber)
     }
-    return Effect.flatMap(
-      transform(
-        self,
-        make(self.acquirer, self.compiler, self.spanAttributes, self.transformRows, self.borrower),
-        fiber,
-        span
-      ) as Effect.Effect<StatementImpl<A>>,
-      (statement) => f(statement, fiber)
-    )
+    return Effect.flatMap(applyTransformer(self, transform, fiber, span), (statement) => f(statement, fiber))
   })
 
-const isSegment = (u: unknown): u is Segment => {
-  if (!hasProperty(u, "_tag")) {
-    return false
-  }
-  switch (u._tag) {
-    case "Literal":
-    case "Parameter":
-    case "ArrayHelper":
-    case "RecordInsertHelper":
-    case "RecordUpdateHelper":
-    case "RecordUpdateHelperSingle":
-    case "Identifier":
-    case "Custom":
-      return true
-    default:
-      return false
-  }
+/**
+ * Backs `SqlClient.batch`: runs the statements on one connection under one
+ * span, with each statement's compiler and row transform and the current
+ * transformer.
+ *
+ * @internal
+ */
+export const executeBatch = (
+  statements: ReadonlyArray<Statement<unknown>>,
+  acquirer: Acquirer,
+  borrower: Borrower | undefined,
+  spanAttributes: ReadonlyArray<readonly [string, unknown]>
+): Effect.Effect<any, SqlError> => {
+  if (statements.length === 0) return Effect.succeed([])
+  // OpenTelemetry names multi-statement batches `BATCH <target>`.
+  const isBatch = statements.length > 1
+  const target = spanTarget(spanAttributes)
+  const name = !isBatch ? spanName(spanAttributes) : target === undefined ? "BATCH" : `BATCH ${target}`
+  return Effect.useSpan(name, { kind: "client" }, (span) =>
+    Effect.withFiber((fiber) => {
+      const transform = fiber.getRef(CurrentTransformer)
+      const impls = statements as ReadonlyArray<StatementImpl<unknown>>
+      const resolved = transform === undefined
+        ? Effect.succeed(impls)
+        : Effect.forEach(impls, (statement) => applyTransformer(statement, transform, fiber, span))
+      return Effect.flatMap(resolved, (statements) => {
+        const compiled = statements.map((statement) => statement.compile())
+        for (const [key, value] of spanAttributes) {
+          span.attribute(key, value)
+        }
+        span.attribute(ATTR_SQL_METHOD, "executeBatch")
+        if (isBatch) {
+          span.attribute(ATTR_DB_OPERATION_NAME, "BATCH")
+          span.attribute(ATTR_DB_OPERATION_BATCH_SIZE, statements.length)
+        }
+        span.attribute(ATTR_DB_QUERY_TEXT, compiled.map(([sql]) => sql).join("; "))
+        return runOnConnection(fiber, span, acquirer, borrower, (connection) =>
+          connection.executeBatch === undefined
+            ? Effect.forEach(
+              compiled,
+              ([sql, params], index) => connection.execute(sql, params, statements[index].transformRows)
+            )
+            : Effect.map(connection.executeBatch(compiled), (results) =>
+              results.map((rows, index) => {
+                const transformRows = statements[index].transformRows
+                return transformRows === undefined ? rows : transformRows(rows)
+              })))
+      })
+    }))
 }
+
+const isSegment = (u: unknown): u is Segment => hasProperty(u, SegmentTypeId)
 
 function convertLiteralOrFragment(clause: string | Fragment): Array<Segment> {
   if (typeof clause === "string") {

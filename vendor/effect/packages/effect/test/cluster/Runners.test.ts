@@ -53,8 +53,7 @@ const TestShardingConfig = ShardingConfig.layer({
   entityMailboxCapacity: 10,
   entityTerminationTimeout: 0,
   entityMessagePollInterval: 5000,
-  sendRetryInterval: 100,
-  refreshAssignmentsInterval: 0
+  sendRetryInterval: 100
 })
 
 const layerServerProtocol = (codecFor: RpcSerialization.CodecFor) =>
@@ -362,6 +361,61 @@ describe.concurrent("Runners.makeRpc", () => {
       saveRequest: (message) => storage.saveRequest(message).pipe(Effect.tap(() => complete))
     }))))
   })
+
+  it.effect("notifies a discarded persisted send only after its transaction commits", () =>
+    Effect.gen(function*() {
+      const runners = yield* Runners.Runners
+      const storage = yield* MessageStorage.MessageStorage
+      const snowflake = yield* Snowflake.Generator
+      let notified = 0
+      const notifyLocal = runners.notifyLocal({
+        message: makeOutgoingRequest(TestRpcPersisted, snowflake.nextUnsafe(), () => Effect.void),
+        discard: true,
+        notify: () =>
+          Effect.sync(() => {
+            notified++
+          })
+      })
+      yield* storage.withTransaction(Effect.gen(function*() {
+        yield* notifyLocal
+        assert.strictEqual(notified, 0)
+      }))
+      assert.strictEqual(notified, 1)
+    }).pipe(Effect.provide(layerLocalRunners())))
+
+  it.effect("a custom runner's failed send notification fails the caller only outside a transaction", () =>
+    Effect.gen(function*() {
+      const storage = yield* MessageStorage.MessageStorage
+      const snowflake = yield* Snowflake.Generator
+      let notified = 0
+      const runners = yield* Runners.make({
+        codecFor: Schema.toCodecJson as RpcSerialization.CodecFor,
+        send: () => Effect.die("unexpected send"),
+        notify: () =>
+          Effect.suspend(() => {
+            notified++
+            return Effect.fail(new ClusterError.RunnerUnavailable({ address: runnerAddress }))
+          }),
+        ping: () => Effect.void,
+        onRunnerUnavailable: () => Effect.void
+      })
+      const notify = () =>
+        runners.notify({
+          address: Option.some(runnerAddress),
+          message: makeOutgoingRequest(TestRpcPersisted, snowflake.nextUnsafe(), () => Effect.void),
+          discard: true
+        })
+      const error = yield* Effect.flip(notify())
+      assert.strictEqual(error._tag, "RunnerUnavailable")
+      yield* storage.withTransaction(Effect.gen(function*() {
+        yield* notify()
+        assert.strictEqual(notified, 1)
+      }))
+      assert.strictEqual(notified, 2)
+    }).pipe(
+      Effect.provide(layerLocalRunners()),
+      Effect.provide(ShardingConfig.layer({ entityReplyPollInterval: "1 hour" }))
+    ))
 
   it.effect("answers a fresh local request without reading or polling storage", () => {
     let reads = 0

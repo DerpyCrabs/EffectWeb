@@ -1383,6 +1383,125 @@ export class ResourceUpdatedNotification extends Rpc.make("notifications/resourc
 }) {}
 
 // =============================================================================
+// Skills
+// =============================================================================
+
+/**
+ * Schema for a file of an Agent Skill served under the MCP Skills extension
+ * (SEP-2640), with the digest and size of its content.
+ *
+ * @stability unstable
+ * @category schemas
+ * @since 4.1.1
+ */
+export class SkillResource extends Schema.Class<SkillResource>(
+  "@effect/ai/McpSchema/SkillResource"
+)({
+  /**
+   * The resource URI of the file.
+   */
+  uri: Schema.String,
+  /**
+   * The SHA-256 digest of the file's bytes, as `sha256:` followed by 64
+   * lowercase hexadecimal digits.
+   */
+  digest: Schema.String.check(Schema.isPattern(/^sha256:[0-9a-f]{64}$/)),
+  /**
+   * The length of the file's bytes.
+   */
+  size: Schema.Natural
+}) {}
+
+/**
+ * Schema for the YAML frontmatter of an Agent Skill's `SKILL.md`, as the
+ * Agent Skills specification defines it (https://agentskills.io/specification).
+ *
+ * **Details**
+ *
+ * Fields the specification does not define are kept unchanged. `McpServer`
+ * checks a skill's frontmatter against this schema before serving it. The
+ * frontmatter of a {@link Skill} received from a server is only checked for
+ * the `name` and `description` that the Skills extension requires; decode it
+ * with this schema for the other fields.
+ *
+ * @stability unstable
+ * @category schemas
+ * @since 4.1.1
+ */
+export const SkillFrontmatter = Schema.StructWithRest(
+  Schema.Struct({
+    /**
+     * 1 to 64 lowercase letters, digits and hyphens, with no leading, trailing
+     * or consecutive hyphen. It names the directory holding `SKILL.md`.
+     */
+    name: Schema.String.check(Schema.isMaxLength(64), Schema.isPattern(/^[a-z0-9]+(?:-[a-z0-9]+)*$/)),
+    /**
+     * What the skill does and when to use it, in 1 to 1024 characters.
+     */
+    description: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(1024)),
+    /**
+     * The skill's license, or the name of a bundled license file.
+     */
+    license: Schema.optionalKey(Schema.String),
+    /**
+     * Environment requirements, in 1 to 500 characters.
+     */
+    compatibility: Schema.optionalKey(Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(500))),
+    /**
+     * Additional properties not defined by the specification.
+     */
+    metadata: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+    /**
+     * Space-separated tools the skill asks to run without approval. Hosts must
+     * ignore it for a skill served over MCP unless the user approved the grant.
+     */
+    "allowed-tools": Schema.optionalKey(Schema.String)
+  }),
+  [UnknownObject]
+)
+
+/**
+ * The YAML frontmatter of an Agent Skill's `SKILL.md`.
+ *
+ * @stability unstable
+ * @category models
+ * @since 4.1.1
+ */
+export type SkillFrontmatter = typeof SkillFrontmatter.Type
+
+/**
+ * Schema for an Agent Skill served under the MCP Skills extension (SEP-2640),
+ * as `skills/list` and `skills/get` describe it.
+ *
+ * @stability unstable
+ * @category schemas
+ * @since 4.1.1
+ */
+export class Skill extends Schema.Class<Skill>(
+  "@effect/ai/McpSchema/Skill"
+)({
+  /**
+   * The resource URI of the skill's `SKILL.md`.
+   */
+  uri: Schema.String,
+  /**
+   * The YAML frontmatter of the skill's `SKILL.md`, as a JSON object, with
+   * every field the author wrote. See {@link SkillFrontmatter} for the fields
+   * the Agent Skills specification defines.
+   */
+  frontmatter: Schema.StructWithRest(
+    Schema.Struct({ name: Schema.String, description: Schema.String }),
+    [UnknownObject]
+  ),
+  /**
+   * Every file of the skill, `SKILL.md` included, or `"dynamic"` when the
+   * server generates the skill's content and publishes no digests.
+   */
+  resources: Schema.Union([Schema.Array(SkillResource), Schema.Literal("dynamic")]),
+  _meta: optional(UnknownObject)
+}) {}
+
+// =============================================================================
 // Prompts
 // =============================================================================
 
@@ -1901,6 +2020,54 @@ export class CallToolResult extends Schema.Class<CallToolResult>("@effect/ai/Mcp
    */
   isError: optional(Schema.Boolean)
 }) {}
+
+/**
+ * Key for {@link ToolErrorInfo} in a tool result's `_meta`.
+ *
+ * @stability unstable
+ * @category constants
+ * @since 4.2.0
+ */
+export const TOOL_ERROR_META_KEY = "website.effect/toolError" as const
+
+/**
+ * Decodes the error classification `McpServer` adds to tool results in
+ * `_meta[TOOL_ERROR_META_KEY]`.
+ *
+ * **Details**
+ *
+ * - `failure`: a declared toolkit failure in either failure mode. `tag` is
+ *   the failure's `_tag` when it is a nonempty string. A declared
+ *   {@link InvalidParams} in `failureMode: "return"` has this classification
+ *   on every protocol revision.
+ * - `invalidInput`: argument decoding failed, or a handler's
+ *   {@link InvalidParams} propagated to the protocol adapter. Revisions before
+ *   `2025-11-25` report these as JSON-RPC errors with code `-32602` instead.
+ * - `internal`: a server-side execution error. For a toolkit tool this is an
+ *   undeclared failure or defect, and the text is replaced with a generic
+ *   message. An {@link InternalError} raised by an `addTool` or `toolSource`
+ *   handler keeps its message, so the text is not guaranteed to be scrubbed.
+ *
+ * Results a handler marks with `isError` itself are not classified. Error
+ * metadata does not populate `structuredContent`.
+ *
+ * @stability unstable
+ * @category schemas
+ * @since 4.2.0
+ */
+export const ToolErrorInfo = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("failure"), tag: Schema.optionalKey(Schema.String) }),
+  Schema.Struct({ kind: Schema.Literals(["invalidInput", "internal"]) })
+])
+
+/**
+ * The classification of an `isError` tool result.
+ *
+ * @stability unstable
+ * @category models
+ * @since 4.2.0
+ */
+export type ToolErrorInfo = typeof ToolErrorInfo.Type
 
 /**
  * Represents a client request to invoke a tool provided by the server.
@@ -2607,6 +2774,14 @@ export class UntitledSingleSelectEnum extends Schema.Class<UntitledSingleSelectE
   default: optional(Schema.String)
 }) {}
 
+const ElicitationEnumOption = Schema.StructWithRest(
+  Schema.Struct({
+    const: Schema.String,
+    title: Schema.String
+  }),
+  [UnknownObject]
+)
+
 /**
  * Schema for a titled single-select field in an MCP elicitation form.
  *
@@ -2620,10 +2795,7 @@ export class TitledSingleSelectEnum extends Schema.Class<TitledSingleSelectEnum>
   type: Schema.tag("string"),
   title: optional(Schema.String),
   description: optional(Schema.String),
-  oneOf: Schema.Array(Schema.Struct({
-    const: Schema.String,
-    title: Schema.String
-  })),
+  oneOf: Schema.Array(ElicitationEnumOption),
   default: optional(Schema.String)
 }) {}
 
@@ -2686,10 +2858,7 @@ export class TitledMultiSelectEnum extends Schema.Class<TitledMultiSelectEnum>(
   minItems: optional(Schema.Int),
   maxItems: optional(Schema.Int),
   items: Schema.Struct({
-    anyOf: Schema.Array(Schema.Struct({
-      const: Schema.String,
-      title: Schema.String
-    }))
+    anyOf: Schema.Array(ElicitationEnumOption)
   }),
   default: optional(Schema.Array(Schema.String))
 }) {}
@@ -2913,13 +3082,23 @@ export type ElicitResult = typeof ElicitResult.Type
  * Version-neutral request for additional MCP client input.
  *
  * @stability unstable
+ * @category schemas
+ * @since 4.0.0
+ */
+export const McpInputRequest = Schema.Union([
+  Schema.Struct({ method: Schema.Literal("roots/list"), params: optional(UnknownObject) }),
+  Schema.Struct({ method: Schema.Literal("sampling/createMessage"), params: UnknownObject }),
+  Schema.Struct({ method: Schema.Literal("elicitation/create"), params: UnknownObject })
+]).annotate({ identifier: "McpInputRequest" })
+
+/**
+ * Version-neutral request for additional MCP client input.
+ *
+ * @stability unstable
  * @category models
  * @since 4.0.0
  */
-export type McpInputRequest =
-  | { readonly method: "roots/list"; readonly params?: Readonly<Record<string, unknown>> | undefined }
-  | { readonly method: "sampling/createMessage"; readonly params: Readonly<Record<string, unknown>> }
-  | { readonly method: "elicitation/create"; readonly params: Readonly<Record<string, unknown>> }
+export type McpInputRequest = typeof McpInputRequest.Type
 
 /**
  * Version-neutral response supplied by an MCP client for a prior input request.
@@ -2943,14 +3122,26 @@ export type McpInputResponse = Readonly<Record<string, unknown>>
  * `requestState` is opaque to the client and is returned unchanged with the
  * keyed input responses.
  *
+ * `InputRequired` is also a schema, so a toolkit tool can declare it as its
+ * `failure`. The constructor validates its fields and throws when they are
+ * invalid.
+ *
  * @stability unstable
  * @category models
  * @since 4.0.0
  */
-export class InputRequired extends Data.TaggedClass("InputRequired")<{
-  readonly inputRequests?: Readonly<Record<string, McpInputRequest>> | undefined
-  readonly requestState?: string | undefined
-}> {
+export class InputRequired extends Schema.TaggedClass<InputRequired>("@effect/ai/McpSchema/InputRequired")(
+  "InputRequired",
+  Schema.Struct({
+    inputRequests: optional(Schema.Record(Schema.String, McpInputRequest)),
+    requestState: optional(Schema.String)
+  }).check(
+    Schema.makeFilter(
+      (fields) => fields.inputRequests !== undefined || fields.requestState !== undefined,
+      { message: "InputRequired requires at least one of inputRequests or requestState" }
+    )
+  )
+) {
   // The overload preserves the requirement that at least one of inputRequests or requestState is present.
   // oxlint-disable-next-line no-useless-constructor
   constructor(
@@ -2962,9 +3153,10 @@ export class InputRequired extends Data.TaggedClass("InputRequired")<{
       | {
         readonly inputRequests?: Readonly<Record<string, McpInputRequest>> | undefined
         readonly requestState: string
-      }
+      },
+    options?: Schema.MakeOptions
   ) {
-    super(fields)
+    super(fields, options)
   }
 }
 

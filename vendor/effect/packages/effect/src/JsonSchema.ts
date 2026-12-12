@@ -35,6 +35,50 @@ export interface JsonSchema {
 }
 
 /**
+ * Options for {@link fromSchemaOpenApi3_1} and {@link fromSchemaOpenApi3_0}.
+ *
+ * **When to use**
+ *
+ * Use when collecting referenced schemas during OpenAPI conversion without a
+ * second traversal.
+ *
+ * **Details**
+ *
+ * During conversion, `onReference` receives the original value of each `$ref`
+ * the converter visits, and each `$dynamicRef` it visits in OpenAPI 3.1.
+ * The callback runs synchronously before rewriting, and `context.keyword`
+ * identifies the keyword. Relative references under different `$id` values can
+ * produce identical callback arguments. The caller handles reference resolution
+ * and deduplication. Errors thrown by the callback propagate.
+ *
+ * **Example** (Collecting referenced OpenAPI components)
+ *
+ * ```ts import.meta.vitest
+ * import { JsonSchema } from "effect"
+ *
+ * const references = new Set<string>()
+ * JsonSchema.fromSchemaOpenApi3_1({
+ *   properties: { customer: { $ref: "#/components/schemas/Customer" } }
+ * }, {
+ *   onReference: (reference) => references.add(reference)
+ * })
+ *
+ * Array.from(references) // => ["#/components/schemas/Customer"]
+ * ```
+ *
+ * @see {@link fromSchemaOpenApi3_1}
+ * @see {@link fromSchemaOpenApi3_0}
+ * @stability unstable
+ * @category models
+ * @since 4.1.8
+ */
+export interface FromOpenApiOptions {
+  readonly onReference?:
+    | ((reference: string, context: { readonly keyword: "$ref" | "$dynamicRef" }) => void)
+    | undefined
+}
+
+/**
  * The set of JSON Schema dialects supported by this module.
  *
  * **When to use**
@@ -353,6 +397,10 @@ export function fromSchemaDraft2020_12(js: JsonSchema): Document<"draft-2020-12"
  * `example` field to `examples`, then delegates to
  * {@link fromSchemaDraft2020_12}.
  *
+ * To collect references for lookup in the source document, pass the unstable
+ * `onReference` callback. It receives the original string for each `$ref` or
+ * `$dynamicRef` the converter visits, such as `#/components/schemas/User`.
+ *
  * **Gotchas**
  *
  * When both `example` and `examples` are present, the singular example is
@@ -376,15 +424,29 @@ export function fromSchemaDraft2020_12(js: JsonSchema): Document<"draft-2020-12"
  * doc.schema.properties // => { user: { $ref: "#/$defs/User" } }
  * ```
  *
+ * @see {@link FromOpenApiOptions}
  * @see {@link fromSchemaOpenApi3_0}
  * @see {@link toMultiDocumentOpenApi3_1}
  * @stability stable
  * @category decoding
  * @since 4.0.0
  */
-export function fromSchemaOpenApi3_1(js: JsonSchema): Document<"draft-2020-12"> {
+// Only the overload that accepts options exposes the unstable API.
+// @effect-diagnostics-next-line apiStabilityLeak:off
+export function fromSchemaOpenApi3_1(js: JsonSchema): Document<"draft-2020-12">
+/**
+ * @stability unstable
+ * @since 4.1.8
+ */
+export function fromSchemaOpenApi3_1(js: JsonSchema, options?: FromOpenApiOptions): Document<"draft-2020-12">
+export function fromSchemaOpenApi3_1(js: JsonSchema, options?: FromOpenApiOptions): Document<"draft-2020-12"> {
   const isRootResource = createsResource(js.$id)
+  const onReference = options?.onReference
   const schema = transformSchema(js, (schema, inEmbeddedResource) => {
+    if (onReference !== undefined) {
+      if (typeof schema.$ref === "string") onReference(schema.$ref, { keyword: "$ref" })
+      if (typeof schema.$dynamicRef === "string") onReference(schema.$dynamicRef, { keyword: "$dynamicRef" })
+    }
     if (!isRootResource && !inEmbeddedResource) rewriteSchemaRef(schema, rewriteOpenApiComponentsReference)
     if (isMetaSchemaUri(schema.$schema, META_SCHEMA_URI_OPEN_API_3_1)) {
       InternalRecord.assignProperty(schema, "$schema", META_SCHEMA_URI_DRAFT_2020_12)
@@ -415,6 +477,10 @@ export function fromSchemaOpenApi3_1(js: JsonSchema): Document<"draft-2020-12"> 
  * `exclusiveMaximum`, and OpenAPI component refs. Only values in OpenAPI
  * schema positions are traversed as schemas.
  *
+ * To collect references for lookup in the source document, pass the unstable
+ * `onReference` callback. It receives the original string for each `$ref`
+ * the converter visits, such as `#/components/schemas/User`.
+ *
  * **Gotchas**
  *
  * OpenAPI 3.0 specifies that `nullable` applies only when the same Schema
@@ -444,14 +510,23 @@ export function fromSchemaOpenApi3_1(js: JsonSchema): Document<"draft-2020-12"> 
  * doc.schema.type // => ["string", "null"]
  * ```
  *
+ * @see {@link FromOpenApiOptions}
  * @see {@link fromSchemaOpenApi3_1}
  * @see {@link fromSchemaDraft07}
  * @stability stable
  * @category decoding
  * @since 4.0.0
  */
-export function fromSchemaOpenApi3_0(schema: JsonSchema): Document<"draft-2020-12"> {
-  return fromSchemaDraft2020_12(convertOpenApi30(schema))
+// Only the overload that accepts options exposes the unstable API.
+// @effect-diagnostics-next-line apiStabilityLeak:off
+export function fromSchemaOpenApi3_0(schema: JsonSchema): Document<"draft-2020-12">
+/**
+ * @stability unstable
+ * @since 4.1.8
+ */
+export function fromSchemaOpenApi3_0(schema: JsonSchema, options?: FromOpenApiOptions): Document<"draft-2020-12">
+export function fromSchemaOpenApi3_0(schema: JsonSchema, options?: FromOpenApiOptions): Document<"draft-2020-12"> {
+  return fromSchemaDraft2020_12(convertOpenApi30(schema, options?.onReference))
 }
 
 /**
@@ -506,9 +581,23 @@ export function fromSchemaOpenApi3_0(schema: JsonSchema): Document<"draft-2020-1
  * @since 4.0.0
  */
 export function toDocumentDraft07(document: Document<"draft-2020-12">): Document<"draft-07"> {
+  return toDocumentDraft07WithDefinitionsPath(document)
+}
+
+/**
+ * Converts to Draft-07 with definitions located at `definitionsPath`, such as
+ * `["components", "schemas"]` after {@link toMultiDocumentComponents}, so
+ * references into them stay in place. Defaults to `$defs` → `definitions`.
+ *
+ * @internal
+ */
+export function toDocumentDraft07WithDefinitionsPath(
+  document: Document<"draft-2020-12">,
+  definitionsPath?: ReadonlyArray<string>
+): Document<"draft-07"> {
   return {
     dialect: "draft-07",
-    ...convertDocument(document, draft07Adapter)
+    ...convertDocument(document, draft07Adapter, undefined, definitionsPath)
   }
 }
 
@@ -620,6 +709,25 @@ export function toDocumentDraft04(document: Document<"draft-2020-12">): Document
  * @since 4.0.0
  */
 export function toMultiDocumentOpenApi3_1(multiDocument: MultiDocument<"draft-2020-12">): MultiDocument<"openapi-3.1"> {
+  return {
+    dialect: "openapi-3.1",
+    ...toMultiDocumentComponents(multiDocument, {
+      target: "OpenAPI 3.1",
+      checkSchema(schema) {
+        rejectKeywordCollisions(schema, OPEN_API_31_TARGET_COLLISIONS, "OpenAPI 3.1", "Draft 2020-12")
+      }
+    })
+  }
+}
+
+/** @internal */
+export function toMultiDocumentComponents(
+  multiDocument: Pick<MultiDocument<"draft-2020-12">, "schemas" | "definitions">,
+  options: {
+    readonly target: string
+    readonly checkSchema?: ((schema: JsonSchema) => void) | undefined
+  }
+): Pick<MultiDocument<"draft-2020-12">, "schemas" | "definitions"> {
   const definitionKeys = Object.keys(multiDocument.definitions)
   const keyMap = new Map<string, string>()
   const usedKeys = new Set(definitionKeys.filter((key) => VALID_OPEN_API_COMPONENTS_SCHEMAS_KEY_REGEXP.test(key)))
@@ -649,7 +757,7 @@ export function toMultiDocumentOpenApi3_1(multiDocument: MultiDocument<"draft-20
     const isRootResource = createsResource(schema.$id)
     const localDefinitions = Predicate.isObject(schema.$defs) ? schema.$defs : undefined
     return transformSchema(schema, (schema, inEmbeddedResource) => {
-      rejectKeywordCollisions(schema, OPEN_API_31_TARGET_COLLISIONS, "OpenAPI 3.1", "Draft 2020-12")
+      options.checkSchema?.(schema)
       rewriteSchemaRef(schema, (reference, keyword) => {
         const path = reference.startsWith("#") ? parseUriFragment(reference) : undefined
         if (path === undefined || path[0] !== "$defs" || path.length < 2) return reference
@@ -661,7 +769,7 @@ export function toMultiDocumentOpenApi3_1(multiDocument: MultiDocument<"draft-20
             Object.hasOwn(multiDocument.definitions, key) &&
             (localDefinitions === undefined || !Object.hasOwn(localDefinitions, key))
           ) {
-            unsupported(keyword, "OpenAPI 3.1", "a schema resource cannot reference the shared definitions pool")
+            unsupported(keyword, options.target, "a schema resource cannot reference the shared definitions pool")
           }
           return reference
         }
@@ -673,7 +781,7 @@ export function toMultiDocumentOpenApi3_1(multiDocument: MultiDocument<"draft-20
   }
 
   const schemas = multiDocument.schemas.map((schema) => rewrite(schema, true)) as unknown as MultiDocument<
-    "openapi-3.1"
+    "draft-2020-12"
   >["schemas"]
   const definitions: Definitions = {}
   for (const key of definitionKeys) {
@@ -685,7 +793,6 @@ export function toMultiDocumentOpenApi3_1(multiDocument: MultiDocument<"draft-20
   }
 
   return {
-    dialect: "openapi-3.1",
     schemas,
     definitions
   }
@@ -957,13 +1064,19 @@ function convertSchema(root: JsonSchema, adapter: Adapter, options?: ConverterOp
 function convertDocument(
   document: Document<"draft-2020-12">,
   adapter: Adapter,
-  options?: ConverterOptions
+  options?: ConverterOptions,
+  definitionsPath?: Path
 ): { readonly schema: JsonSchema; readonly definitions: Definitions } {
   return runConverter(adapter, { ...options, trackIds: true }, (convert) => ({
     schema: convert(document.schema) as JsonSchema,
     definitions: mapObject(
       document.definitions,
-      (definition, key) => convert(definition, ["$defs", key], ["definitions", key]) as JsonSchema
+      (definition, key) =>
+        convert(
+          definition,
+          [...(definitionsPath ?? ["$defs"]), key],
+          [...(definitionsPath ?? ["definitions"]), key]
+        ) as JsonSchema
     ) as Definitions
   }))
 }
@@ -1315,11 +1428,12 @@ function convertDependencies(
   if (Object.keys(dependencies).length > 0) InternalRecord.assignProperty(out, "dependencies", dependencies)
 }
 
-function convertOpenApi30(root: JsonSchema): JsonSchema {
+function convertOpenApi30(root: JsonSchema, onReference: FromOpenApiOptions["onReference"]): JsonSchema {
   return convertSchema(root, (source, context) => {
     const out: JsonSchema = {}
 
     if (typeof source.$ref === "string") {
+      onReference?.(source.$ref, { keyword: "$ref" })
       context.reference(out, rewriteOpenApiComponentsReference(source.$ref))
       return out
     }

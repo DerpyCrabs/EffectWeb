@@ -143,7 +143,20 @@ export class Sharding extends Context.Service<Sharding, {
       readonly concurrency?: number | "unbounded" | undefined
       readonly mailboxCapacity?: number | "unbounded" | undefined
       readonly mailboxMetrics?: boolean | undefined
+      /**
+       * When `true`, a handler defect fails only its request instead of
+       * restarting the entity and replaying its in-flight requests.
+       */
       readonly disableFatalDefects?: boolean | undefined
+      /**
+       * Schedule for restarting an entity after a defect and for retrying failed
+       * handler construction.
+       *
+       * Backoff is tracked per entity and resets once a request completes.
+       * When the policy ends, the default (500 ms growing by 1.5x, capped at 10
+       * seconds) continues, so restarts never stop; use `disableFatalDefects` to
+       * avoid them.
+       */
       readonly defectRetryPolicy?: Schedule.Schedule<any, unknown> | undefined
       readonly spanAttributes?: Record<string, string> | undefined
     }
@@ -275,6 +288,12 @@ const make = Effect.gen(function*() {
   const selfShards = MutableHashSet.empty<ShardId>()
   // open while shard lock storage is healthy
   const shardLocksHealthyLatch = Latch.makeUnsafe(true)
+  // Empty liveness probes do not prove that the lock connection has recovered.
+  let shardLocksFailingSince: number | undefined
+  const shardLockExpirationMillis = Duration.toMillis(config.shardLockExpiration)
+  const shardLocksExpired = () =>
+    shardLocksFailingSince !== undefined &&
+    clock.currentTimeMillisUnsafe() - shardLocksFailingSince >= shardLockExpirationMillis
 
   // the active shards are the ones that we have acquired the lock for
   const acquiredShards = MutableHashSet.empty<ShardId>()
@@ -686,6 +705,7 @@ const make = Effect.gen(function*() {
 
     const markShardLocksUnhealthy = (cause: Cause.Cause<unknown>) =>
       Effect.suspend(() => {
+        shardLocksFailingSince ??= clock.currentTimeMillisUnsafe()
         if (!shardLocksHealthyLatch.closeUnsafe()) return Effect.void
 
         const affectedShards = MutableHashSet.fromIterable([...acquiredShards, ...releasingShards])
@@ -725,7 +745,10 @@ const make = Effect.gen(function*() {
       const refreshed = [...acquiredShards, ...releasingShards]
       return Effect.map(
         runnerStorage.refresh(selfAddress, refreshed),
-        (acquired) => releaseLostShards(refreshed, acquired)
+        (acquired) => {
+          shardLocksFailingSince = undefined
+          return releaseLostShards(refreshed, acquired)
+        }
       )
     }).pipe(
       Effect.retry({
@@ -1459,7 +1482,11 @@ const make = Effect.gen(function*() {
 
     while (true) {
       // Ensure the current runner is registered
-      if (selfRunner && !isShutdown.current && !MutableHashMap.has(allRunners, selfRunner)) {
+      if (selfRunner && shardLocksExpired()) {
+        if (MutableHashMap.has(allRunners, selfRunner)) {
+          yield* withRegistrationLock(withTimeout(runnerStorage.unregister(selfRunner.address)))
+        }
+      } else if (selfRunner && !isShutdown.current && !MutableHashMap.has(allRunners, selfRunner)) {
         yield* withRegistrationLock(Effect.gen(function*() {
           if (isShutdown.current) return
           yield* Effect.logDebug("Registering runner", selfRunner)
@@ -1537,7 +1564,7 @@ const make = Effect.gen(function*() {
       healthyRunnerCount = MutableHashSet.size(healthyRunners)
 
       // Ensure the current runner is registered
-      if (selfRunner && !isShutdown.current && !MutableHashMap.has(allRunners, selfRunner)) {
+      if (selfRunner && !isShutdown.current && !shardLocksExpired() && !MutableHashMap.has(allRunners, selfRunner)) {
         continue
       }
 
@@ -1644,7 +1671,6 @@ const make = Effect.gen(function*() {
         })
       )
       const client = yield* RpcClient.makeNoSerialization(entity.protocol, {
-        spanPrefix: `${entity.type}.client`,
         disableTracing: !Context.get(entity.protocol.annotations, ClusterSchema.ClientTracingEnabled),
         supportsAck: true,
         generateRequestId: () => snowflakeGen.nextUnsafe() as any,
@@ -1697,7 +1723,10 @@ const make = Effect.gen(function*() {
               }
               clientRequests.set(id, entry)
               respond = makeClientRespond(entry, client.write)
-              return sendOutgoing(message, false)
+              // A failed send leaves no reply or interrupt to release the entry.
+              // Only drop the local bookkeeping, as the request may have been
+              // persisted.
+              return Effect.tapError(sendOutgoing(message, false), () => Effect.sync(() => clientRequests.delete(id)))
             }
             case "Ack": {
               const requestId = Snowflake.Snowflake(options.message.requestId)

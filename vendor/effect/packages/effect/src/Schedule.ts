@@ -715,7 +715,8 @@ export const cron: {
       return Cause.done(Duration.zero)
     }
     return effect.sync(() => {
-      const next = Cron.next(cron, now).getTime()
+      let next = Cron.next(cron, now).getTime()
+      if (Duration.isZero(Duration.millis(next - now))) next = Cron.next(cron, next).getTime()
       const duration = Duration.millis(next - now)
       return [duration, duration]
     })
@@ -829,22 +830,28 @@ export const min = <
 > =>
   fromStep(effect.map(
     effect.all(schedules.map(toStep)),
-    (steps) => (now, input) =>
-      effect.flatMap(
-        effect.forEach(steps, (step) =>
-          Pull.matchEffect(step(now, input as never), {
-            onSuccess: (result) => effect.succeed(result[1]),
-            onDone: () => effect.undefined,
-            onFailure: effect.failCause
-          })),
-        (results) => {
-          const duration = minDuration(results)
-          if (duration === undefined) {
-            return Cause.done(Duration.zero)
+    (steps) => {
+      const active: Array<(typeof steps)[number] | undefined> = steps
+      return (now, input) =>
+        effect.flatMap(
+          effect.forEach(active, (step, index) =>
+            step === undefined ? effect.undefined : Pull.matchEffect(step(now, input as never), {
+              onSuccess: (result) => effect.succeed(result[1]),
+              onDone: () => {
+                active[index] = undefined
+                return effect.undefined
+              },
+              onFailure: effect.failCause
+            })),
+          (results) => {
+            const duration = minDuration(results)
+            if (duration === undefined) {
+              return Cause.done(Duration.zero)
+            }
+            return effect.succeed([duration, duration] as [Duration.Duration, Duration.Duration])
           }
-          return effect.succeed([duration, duration] as [Duration.Duration, Duration.Duration])
-        }
-      )
+        )
+    }
   ))
 
 const minDuration = (results: ReadonlyArray<Duration.Duration | undefined>): Duration.Duration | undefined => {
@@ -983,7 +990,7 @@ export const fixed = (interval: Duration.Input): Schedule<number> => {
         }
         const runningBehind = meta.now > (lastRun + window)
         const boundary = window - ((meta.now - start) % window)
-        const delay = runningBehind ? 0 : boundary === 0 ? window : boundary
+        const delay = runningBehind ? 0 : Duration.isZero(Duration.millis(boundary)) ? window : boundary
         lastRun = runningBehind ? meta.now : meta.now + delay
         return [meta.attempt - 1, Duration.millis(delay)] as const
       })
@@ -1469,10 +1476,11 @@ export {
 export const windowed = (interval: Duration.Input): Schedule<number> => {
   const window = Duration.toMillis(Duration.fromInputUnsafe(interval))
   return fromStepWithMetadata(effect.succeed((meta) =>
-    effect.sync(() => [
-      meta.attempt - 1,
-      window === 0 ? Duration.zero : Duration.millis(window - (meta.elapsed % window))
-    ])
+    effect.sync(() => {
+      if (window === 0) return [meta.attempt - 1, Duration.zero] as const
+      const delay = Duration.millis(window - (meta.elapsed % window))
+      return [meta.attempt - 1, Duration.isZero(delay) ? Duration.millis(window) : delay] as const
+    })
   ))
 }
 
