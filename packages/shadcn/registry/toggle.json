@@ -4,7 +4,7 @@
   "type": "registry:ui",
   "title": "Toggle",
   "dependencies": [
-    "@effectweb/base-ui@0.17.0",
+    "@effectweb/base-ui@0.18.0",
     "class-variance-authority"
   ],
   "registryDependencies": [

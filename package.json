@@ -1,6 +1,6 @@
 {
   "name": "effectweb-workspace",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "private": true,
   "workspaces": [
     "packages/runtime",
@@ -60,7 +60,6 @@
     "@types/node": "^26.6.12",
     "@vitest/coverage-v8": "5.1.2",
     "effect": "4.2.1",
-    "esbuild": "0.28.2",
     "happy-dom": "21.0.4",
     "idb": "8.0.4",
     "markdown-it": "15.0.3",

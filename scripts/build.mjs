@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { transformSync } from 'esbuild';
 import { compile } from '../packages/compiler/native.cjs';
 
+import { transpile } from './transpile.mjs';
 import { packages } from './packages.mjs';
 import { publishBuild } from './publish-build.mjs';
 
@@ -51,15 +51,8 @@ try {
             ),
           ),
         ).code;
-      const output = transformSync(source, {
-        target: 'es2022',
-        supported: { 'import-attributes': true },
-        format: 'esm',
-        loader: 'ts',
-        sourcefile: file,
-        tsconfigRaw: { compilerOptions: { verbatimModuleSyntax: true } },
-      });
-      writeFileSync(`${dist}/${file.replace(/\.tsx?$/, '.js')}`, output.code);
+      const output = transpile(`${root}/src/${file}`, source);
+      writeFileSync(`${dist}/${file.replace(/\.tsx?$/, '.js')}`, output);
     }
   }
 

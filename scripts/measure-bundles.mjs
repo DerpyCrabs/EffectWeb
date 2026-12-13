@@ -1,5 +1,4 @@
 import { build } from 'vite';
-import { build as buildEsbuild } from 'esbuild';
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -7,6 +6,9 @@ import assert from 'node:assert/strict';
 mkdirSync(resolve('artifacts'), { recursive: true });
 const directory = mkdtempSync(resolve('artifacts/bundle-'));
 const cases = {
+  keycloak: `import * as adapter from '@effectweb/keycloak'; window.adapter = adapter;`,
+  'tanstack-form': `import * as adapter from '@effectweb/tanstack-form'; window.adapter = adapter;`,
+  mount: `import { makeMount } from 'effectweb'; window.mount = makeMount;`,
   owner: `import { modelOwner } from 'effectweb'; window.app=modelOwner({count:0});`,
   ownedQuery: `import { modelOwner } from 'effectweb'; import { queryCache, query, observeQuery } from '@effectweb/query'; import { Effect } from 'effect'; const app=modelOwner({result:undefined}); const cache=app.own(queryCache()); const source=observeQuery(app,cache,query({name:'sample',load:()=>Effect.succeed(1)}),result=>app.patch({result})); source.select(true); window.app=app;`,
   unusedView: `import { view, mount } from 'effectweb'; const Unused = view((model, send) => <button onClick={() => send(model.id)}><span>UNUSED_VIEW_MARKER</span>{model.label}</button>); const View = view((model, send) => <p>{model.text}</p>); mount(document.body, View, {model:()=>({text:'hello'}),send:()=>{},subscribe:()=>()=>{}});`,
@@ -50,36 +52,13 @@ try {
   if (process.argv.includes('--check')) {
     // Includes Effect cancellation/settlement, owned content and native control/event bindings.
     assert.ok(report.unusedView.gzip < report.view.gzip + 100, 'Unused views retain runtime code');
-  }
-  // Rolldown removes unused Effect barrel exports that esbuild currently retains. Exercise
-  // both bundlers so small adapters and basic mounting do not retain unused Effect APIs.
-  for (const [name, gzipLimit] of [
-    ['keycloak', 20_000],
-    ['tanstack-form', 30_000],
-    // Effect 4.2.1: 20,587 gzip bytes with unused list and observation definitions removed.
-    ['mount', 21_000],
-  ]) {
-    const output = await buildEsbuild({
-      stdin: {
-        contents:
-          name === 'mount'
-            ? `import { makeMount } from 'effectweb'; window.mount = makeMount;`
-            : `import * as adapter from '@effectweb/${name}'; window.adapter = adapter;`,
-        resolveDir: process.cwd(),
-      },
-      tsconfigRaw: {},
-      bundle: true,
-      minify: true,
-      write: false,
-      format: 'esm',
-      platform: 'browser',
-      define: { 'process.env.NODE_ENV': '"production"' },
-    });
-    const code = output.outputFiles[0].contents;
-    const gzip = gzipSync(code).length;
-    report[`esbuild-${name}`] = { bytes: code.length, gzip };
-    if (process.argv.includes('--check'))
-      assert.ok(gzip < gzipLimit, `${name} esbuild bundle exceeds ${gzipLimit} gzip bytes`);
+    for (const [name, limit] of Object.entries({
+      keycloak: 20_000,
+      'tanstack-form': 30_000,
+      mount: 21_000,
+    })) {
+      assert.ok(report[name].gzip < limit, `${name} bundle exceeds ${limit} gzip bytes`);
+    }
   }
   console.log(JSON.stringify(report, null, 2));
 } finally {

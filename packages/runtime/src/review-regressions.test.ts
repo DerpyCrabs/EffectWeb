@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
 import { expect, it } from 'vitest';
-import { transformSync } from 'esbuild';
-import { runInNewContext } from 'node:vm';
+import { executeModule } from '../../../tests/unit/execute-module.js';
 import { Effect, Exit } from 'effect';
 import * as AsyncResult from 'effect/reactivity/AsyncResult';
 import { compile } from '../../compiler/src/compile.js';
@@ -11,20 +10,18 @@ import { modelOwner } from './owner.js';
 import { protectSnapshot } from './snapshot.js';
 import { controlledEffect } from './testing.js';
 
-function compiledView<M>(render: string): dom.View<M, never> {
+async function compiledView<M>(render: string): Promise<dom.View<M, never>> {
   const source = `import { view, list, observe } from 'effectweb'; export const App = view(${render});`;
-  const code = transformSync(compile(source, 'regression.tsx').code, { format: 'cjs' }).code;
-  const module = { exports: {} as { App: dom.View<M, never> } };
-  runInNewContext(code, { module, exports: module.exports, require: () => dom });
-  return module.exports.App;
+  const exports = await executeModule(compile(source, 'regression.tsx').code, dom);
+  return exports.App as dom.View<M, never>;
 }
 
-it('changes list rendering when equal captures come from different callback sites', () => {
+it('changes list rendering when equal captures come from different callback sites', async () => {
   const owner = modelOwner({ flip: false, rows: ['a', 'b'] });
   const host = document.createElement('div');
   const stop = dom.mount(
     host,
-    compiledView<{ flip: boolean; rows: string[] }>(
+    await compiledView<{ flip: boolean; rows: string[] }>(
       'm => m.flip ? list(m.rows, r => <b>{r}</b>) : list(m.rows, r => <i>{r}</i>)',
     ),
     owner.source,
@@ -39,12 +36,12 @@ it('changes list rendering when equal captures come from different callback site
 
 it.each(['(row, index = 0) => <i>{row}{index}</i>', '(row, ...rest) => <i>{row}{rest[0]}</i>'])(
   'updates shifted indices for %s',
-  (render) => {
+  async (render) => {
     const owner = modelOwner({ rows: ['a', 'b'] });
     const host = document.createElement('div');
     const stop = dom.mount(
       host,
-      compiledView<{ rows: string[] }>(`m => list(m.rows, ${render})`),
+      await compiledView<{ rows: string[] }>(`m => list(m.rows, ${render})`),
       owner.source,
     );
     expect(host.textContent).toBe('a0b1');
@@ -150,10 +147,14 @@ it.each([true, false])(
 it.each([
   'm => m.flip ? <div style={{ backgroundColor: "blue" }}>x</div> : <div style="color:red">x</div>',
   'm => m.flip ? <main><div style={{ backgroundColor: "blue" }}>{m.text}</div></main> : <main><div style="color:red">{m.text}</div></main>',
-])('reconciles cloned styles when switching sites: %s', (render) => {
+])('reconciles cloned styles when switching sites: %s', async (render) => {
   const owner = modelOwner({ flip: false, text: 'x' });
   const host = document.createElement('div');
-  const stop = dom.mount(host, compiledView<{ flip: boolean; text: string }>(render), owner.source);
+  const stop = dom.mount(
+    host,
+    await compiledView<{ flip: boolean; text: string }>(render),
+    owner.source,
+  );
   const element = host.querySelector('div')!;
   expect(element.style.color).toBe('red');
   owner.patch({ flip: true });
@@ -180,12 +181,12 @@ it('protects extra array properties without evaluating their accessors', () => {
   expect(Object.isFrozen(array[symbol])).toBe(true);
 });
 
-it('uses current indices when an index-free list changes renderers after moving', () => {
+it('uses current indices when an index-free list changes renderers after moving', async () => {
   const owner = modelOwner({ indexed: false, rows: ['a', 'b'] });
   const host = document.createElement('div');
   const stop = dom.mount(
     host,
-    compiledView<{ indexed: boolean; rows: string[] }>(
+    await compiledView<{ indexed: boolean; rows: string[] }>(
       'm => m.indexed ? list(m.rows, (row, index) => <b>{row}{index}</b>) : list(m.rows, row => <i>{row}</i>)',
     ),
     owner.source,
@@ -199,7 +200,7 @@ it('uses current indices when an index-free list changes renderers after moving'
   expect(actual).toBe('b0a1');
 });
 
-it('runs capture before nonbubbling target handlers', () => {
+it('runs capture before nonbubbling target handlers', async () => {
   const calls: string[] = [];
   const owner = modelOwner({
     capture: () => {
@@ -212,7 +213,7 @@ it('runs capture before nonbubbling target handlers', () => {
   const host = document.createElement('div');
   const stop = dom.mount(
     host,
-    compiledView<{ capture: () => void; bubble: () => void }>(
+    await compiledView<{ capture: () => void; bubble: () => void }>(
       'm => <input onChangeCapture={m.capture} onChange={m.bubble} />',
     ),
     owner.source,
@@ -223,7 +224,7 @@ it('runs capture before nonbubbling target handlers', () => {
   expect(calls).toEqual(['capture', 'target']);
 });
 
-it('honors ancestor capture cancellation before a nonbubbling target handler', () => {
+it('honors ancestor capture cancellation before a nonbubbling target handler', async () => {
   const calls: string[] = [];
   const owner = modelOwner({
     capture: (event: Event) => {
@@ -237,7 +238,7 @@ it('honors ancestor capture cancellation before a nonbubbling target handler', (
   const host = document.createElement('div');
   const stop = dom.mount(
     host,
-    compiledView<{ capture: (event: Event) => void; target: () => void }>(
+    await compiledView<{ capture: (event: Event) => void; target: () => void }>(
       'm => <div onChangeCapture={m.capture}><input onChange={m.target} /></div>',
     ),
     owner.source,
@@ -248,7 +249,7 @@ it('honors ancestor capture cancellation before a nonbubbling target handler', (
   owner.dispose();
 });
 
-it('validates the field against retained keys again after replacing a collection', () => {
+it('validates the field against retained keys again after replacing a collection', async () => {
   let inspections = 0;
   const a = new Proxy(
     { id: 1, code: 1 },
@@ -266,7 +267,7 @@ it('validates the field against retained keys again after replacing a collection
   const host = document.createElement('div');
   const stop = dom.mount(
     host,
-    compiledView<typeof initial>(
+    await compiledView<typeof initial>(
       'm => list(m.rows, r => <b>{r.code === m.selected ? "*" : "-"}</b>)',
     ),
     owner.source,
@@ -286,7 +287,7 @@ it('validates the field against retained keys again after replacing a collection
   owner.dispose();
 });
 
-it('limits selection updates by field, including duplicate values and changed list identities', () => {
+it('limits selection updates by field, including duplicate values and changed list identities', async () => {
   const rendered: string[] = [];
   const a = { id: 'a', group: 'a' },
     b = { id: 'b', group: 'b' },
@@ -296,7 +297,7 @@ it('limits selection updates by field, including duplicate values and changed li
   const host = document.createElement('div');
   const stop = dom.mount(
     host,
-    compiledView<typeof initial>(`m => {
+    await compiledView<typeof initial>(`m => {
      const record=m.record;
      return list(m.rows, r => r.id, (r,i) => {
        record(r.id);
@@ -319,7 +320,7 @@ it('limits selection updates by field, including duplicate values and changed li
   owner.dispose();
 });
 
-it('does not read guarded accessors while checking selection changes', () => {
+it('does not read guarded accessors while checking selection changes', async () => {
   let reads = 0;
   const initial = {
     rows: [
@@ -338,7 +339,7 @@ it('does not read guarded accessors while checking selection changes', () => {
   const host = document.createElement('div');
   const stop = dom.mount(
     host,
-    compiledView<typeof initial>(
+    await compiledView<typeof initial>(
       'm => list(m.rows, r=>r.id, r=><b>{r.hidden ? "hidden" : r.group === m.selected}</b>)',
     ),
     owner.source,
@@ -350,7 +351,7 @@ it('does not read guarded accessors while checking selection changes', () => {
   owner.dispose();
 });
 
-it('refreshes handlers that use the selected value outside a comparison', () => {
+it('refreshes handlers that use the selected value outside a comparison', async () => {
   const calls: number[] = [];
   const initial = {
     rows: [{ id: 1 }, { id: 2 }, { id: 3 }],
@@ -361,7 +362,7 @@ it('refreshes handlers that use the selected value outside a comparison', () => 
   const host = document.createElement('div');
   const stop = dom.mount(
     host,
-    compiledView<typeof initial>(
+    await compiledView<typeof initial>(
       'm => {const pick=m.pick;return list(m.rows,r=>r.id,r=><button onClick={()=>pick(m.selected)}>{r.id === m.selected ? "yes":"no"}</button>)}',
     ),
     owner.source,
@@ -373,7 +374,7 @@ it('refreshes handlers that use the selected value outside a comparison', () => 
   owner.dispose();
 });
 
-it('skips unchanged observed regions and follows new captures, sources and sites', () => {
+it('skips unchanged observed regions and follows new captures, sources and sites', async () => {
   const a = modelOwner({ label: 'a' });
   const b = modelOwner({ label: 'a' });
   const seen: string[] = [];
@@ -390,7 +391,7 @@ it('skips unchanged observed regions and follows new captures, sources and sites
   const host = document.createElement('div');
   const stop = dom.mount(
     host,
-    compiledView<ReturnType<typeof owner.read>>(
+    await compiledView<ReturnType<typeof owner.read>>(
       `({source, prefix, flip, record}) => flip
       ? observe(source, s => <i onClick={() => record(prefix)}>{record(s.label)}</i>)
       : observe(source, s => <button onClick={() => record(prefix)}>{record(s.label)}</button>)`,
@@ -418,13 +419,13 @@ it('skips unchanged observed regions and follows new captures, sources and sites
   b.dispose();
 });
 
-it('inserts contiguous new rows once and preserves focused survivors across mixed edits', () => {
+it('inserts contiguous new rows once and preserves focused survivors across mixed edits', async () => {
   const owner = modelOwner({ rows: [2, 5, 6] });
   const host = document.createElement('div');
   document.body.append(host);
   const stop = dom.mount(
     host,
-    compiledView<{ rows: number[] }>(
+    await compiledView<{ rows: number[] }>(
       'm => <main>{list(m.rows, n => n, (n, index) => <button>{n}/{index}</button>)}</main>',
     ),
     owner.source,
@@ -450,12 +451,12 @@ it('inserts contiguous new rows once and preserves focused survivors across mixe
   owner.dispose();
 });
 
-it('does not shadow event properties on unrelated targets and handles redispatch', () => {
+it('does not shadow event properties on unrelated targets and handles redispatch', async () => {
   const host = document.createElement('div');
   const calls: EventTarget[] = [];
   const stop = dom.mount(
     host,
-    compiledView<{ track: (target: EventTarget) => void }>(
+    await compiledView<{ track: (target: EventTarget) => void }>(
       'm => <main><button onMouseMove={e=>m.track(e.currentTarget)}/><span/></main>',
     ),
     {
@@ -480,7 +481,7 @@ it('does not shadow event properties on unrelated targets and handles redispatch
   stop.dispose();
 });
 
-it('resamples opaque methods inside a region when its parent is refreshed', () => {
+it('resamples opaque methods inside a region when its parent is refreshed', async () => {
   const local = modelOwner({ key: 'name' });
   let value = 'old';
   const owner = modelOwner({
@@ -491,7 +492,7 @@ it('resamples opaque methods inside a region when its parent is refreshed', () =
   const host = document.createElement('div');
   const stop = dom.mount(
     host,
-    compiledView<ReturnType<typeof owner.read>>(
+    await compiledView<ReturnType<typeof owner.read>>(
       '({source,store})=>observe(source, s=><i>{store.get(s.key)}</i>)',
     ),
     owner.source,
@@ -505,7 +506,7 @@ it('resamples opaque methods inside a region when its parent is refreshed', () =
   local.dispose();
 });
 
-it('compares scalar rows by value for independent cursors, duplicates and reordered items', () => {
+it('compares scalar rows by value for independent cursors, duplicates and reordered items', async () => {
   const calls: number[] = [];
   const initial = {
     rows: [1, 2, 2, 3, 4],
@@ -517,7 +518,7 @@ it('compares scalar rows by value for independent cursors, duplicates and reorde
   const owner = modelOwner(initial);
   const stop = dom.mount(
     host,
-    compiledView<typeof initial>(`m => {
+    await compiledView<typeof initial>(`m => {
     const record = m.record;
     return list(m.rows, (n,i) => {
       record(n);
@@ -541,13 +542,13 @@ it('compares scalar rows by value for independent cursors, duplicates and reorde
   owner.dispose();
 });
 
-it('does not confuse scalar values with custom keys or skip other captures', () => {
+it('does not confuse scalar values with custom keys or skip other captures', async () => {
   const initial = { rows: [10, 20, 30], active: 10, label: 'a' };
   const host = document.createElement('div');
   const owner = modelOwner(initial);
   const stop = dom.mount(
     host,
-    compiledView<typeof initial>(`m =>
+    await compiledView<typeof initial>(`m =>
     list(m.rows, n => n / 10, n => <button title={m.label}>{n===m.active ? 'x' : '-'}</button>)
   `),
     owner.source,

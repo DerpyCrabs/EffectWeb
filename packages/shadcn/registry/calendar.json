@@ -4,7 +4,7 @@
   "type": "registry:ui",
   "title": "Calendar",
   "dependencies": [
-    "@effectweb/lucide@0.17.0"
+    "@effectweb/lucide@0.18.0"
   ],
   "registryDependencies": [
     "@effectweb/button",

@@ -5,7 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { resolve, join } from 'node:path';
-import { build } from 'esbuild';
+import { build } from 'vite/rolldown';
 import { chromium } from '@playwright/test';
 
 const current = new URL('../packages/runtime/src/', import.meta.url).pathname;
@@ -66,12 +66,18 @@ try {
   for (const [name, source] of Object.entries(variants))
     for (const mode of ['development', 'production'])
       await build({
-        stdin: { contents: entry, resolveDir: source, sourcefile: 'benchmark.ts', loader: 'ts' },
-        bundle: true,
-        format: 'esm',
-        minify: true,
-        define: { __EFFECTWEB_DEV__: String(mode === 'development') },
-        outfile: join(directory, `${name}-${mode}.js`),
+        cwd: source,
+        input: 'benchmark.ts',
+        plugins: [
+          {
+            name: 'owner-benchmark',
+            resolveId: (id) => (id === 'benchmark.ts' ? join(source, id) : null),
+            load: (id) => (id === join(source, 'benchmark.ts') ? entry : null),
+          },
+        ],
+        platform: 'browser',
+        transform: { define: { __EFFECTWEB_DEV__: String(mode === 'development') } },
+        output: { file: join(directory, `${name}-${mode}.js`), format: 'es', minify: true },
         logLevel: 'silent',
       });
   await new Promise((done) => server.listen(0, '127.0.0.1', done));

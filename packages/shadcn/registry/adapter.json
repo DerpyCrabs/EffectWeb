@@ -4,7 +4,7 @@
   "type": "registry:lib",
   "title": "Adapter",
   "dependencies": [
-    "@effectweb/base-ui@0.17.0"
+    "@effectweb/base-ui@0.18.0"
   ],
   "files": [
     {

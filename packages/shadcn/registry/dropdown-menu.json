@@ -4,8 +4,8 @@
   "type": "registry:ui",
   "title": "Dropdown Menu",
   "dependencies": [
-    "@effectweb/base-ui@0.17.0",
-    "@effectweb/lucide@0.17.0"
+    "@effectweb/base-ui@0.18.0",
+    "@effectweb/lucide@0.18.0"
   ],
   "registryDependencies": [
     "@effectweb/placement",

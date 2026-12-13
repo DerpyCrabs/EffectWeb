@@ -1,6 +1,5 @@
 import { expect, it } from 'vitest';
-import { transformSync } from 'esbuild';
-import { runInNewContext } from 'node:vm';
+import { executeModule } from '../../../tests/unit/execute-module.js';
 import { compile as compileSource, diagnose } from './compile';
 
 type Markup = { tag: string; props: Record<string, unknown> };
@@ -41,16 +40,11 @@ const runtime = {
       return build(site);
     },
 };
-function execute(source: string, development = false): Record<string, unknown> {
+function execute(source: string, development = false) {
   const result = compileSource(`import { view } from 'effectweb';\n${source}`, 'semantics.tsx', {
     development,
   });
-  const js = transformSync(result.code, { target: 'es2022', format: 'cjs', loader: 'ts' }).code;
-  const exports = {};
-  // Execute generated code against a value-only JSX host to inspect JavaScript evaluation.
-  const module = { exports };
-  runInNewContext(js, { require: () => runtime, exports, module });
-  return module.exports;
+  return executeModule(result.code, runtime);
 }
 function content(value: unknown): string {
   if (value == null || typeof value === 'boolean') return '';
@@ -142,8 +136,8 @@ const cases = [
 for (const development of [true, false]) {
   it.each(cases)(
     'preserves ordinary JavaScript: %s (development=' + development + ')',
-    (_name, body, expected) => {
-      const exports = execute(`export const render=view(model=>{${body}});`, development);
+    async (_name, body, expected) => {
+      const exports = await execute(`export const render=view(model=>{${body}});`, development);
       const render = exports.render as (model: object) => unknown;
       expect(content(render({ items: [1, 2, 3], kind: 'a', label: 'one', extra: {} }))).toBe(
         expected,
@@ -152,8 +146,8 @@ for (const development of [true, false]) {
   );
 }
 
-it('evaluates JSX props and children once, in source order, including overridden props', () => {
-  const exports = execute(`
+it('evaluates JSX props and children once, in source order, including overridden props', async () => {
+  const exports = await execute(`
     const calls=[];const read=(name,value)=>{calls.push(name);return value};
     const Panel=view(props=><p>{props.children}</p>);
     export const output=<Panel children={read('first',<i>A</i>)} {...read('spread',{children:<b>B</b>})}>{read('child',<b>C</b>)}</Panel>;
@@ -161,10 +155,10 @@ it('evaluates JSX props and children once, in source order, including overridden
   expect(exports.calls).toEqual(['first', 'spread', 'child']);
   expect(content(exports.output)).toBe('C');
 });
-it('preserves each render frame and each event closure without caching rest objects', () => {
-  const { render } = execute(
+it('preserves each render frame and each event closure without caching rest objects', async () => {
+  const { render } = (await execute(
     `export const render=view(model=>{const {...rest}=model;return <button data-value={rest} onClick={()=>rest}/>});`,
-  ) as { render: (model: object) => Markup };
+  )) as { render: (model: object) => Markup };
   const model = { label: 'one' };
   const first = render(model),
     second = render(model);
@@ -172,45 +166,47 @@ it('preserves each render frame and each event closure without caching rest obje
   expect((first.props.onClick as () => unknown)()).toBe(first.props['data-value']);
   expect((second.props.onClick as () => unknown)()).toBe(second.props['data-value']);
 });
-it('passes __proto__ as an own JSX prop without changing the props prototype', () => {
-  const { output } = execute(`
+it('passes __proto__ as an own JSX prop without changing the props prototype', async () => {
+  const { output } = await execute(`
     const Panel=view(props=>({own:Object.hasOwn(props,'__proto__'),value:props.__proto__,inherited:props.injected}));
     export const output=<Panel __proto__={{injected:true}}/>;`);
   expect(output).toEqual({ own: true, value: { injected: true }, inherited: undefined });
 });
-it('supports namespace components, ordinary render callbacks and higher-order view factories', () => {
-  const { render } = execute(`import * as EW from 'effectweb';
+it('supports namespace components, ordinary render callbacks and higher-order view factories', async () => {
+  const { render } = (await execute(`import * as EW from 'effectweb';
     const make=factory=>factory;const define=make(EW.view);const row=({label})=><b>{label}</b>;
     const ui={Panel:define(props=><section>{props.children}</section>)};
-    export const render=define(model=><ui.Panel>{row(model)}</ui.Panel>);`) as {
+    export const render=define(model=><ui.Panel>{row(model)}</ui.Panel>);`)) as {
     render: (model: object) => unknown;
   };
   expect(content(render({ label: 'ordinary' }))).toBe('ordinary');
 });
-it('preserves normal early completion and uncaught exceptions', () => {
-  const { render } = execute(
+it('preserves normal early completion and uncaught exceptions', async () => {
+  const { render } = (await execute(
     `export const render=view(model=>{if(model.hidden)return;if(model.bad)throw Error('render failed');return <b>ok</b>});`,
-  ) as { render: (model: object) => unknown };
+  )) as { render: (model: object) => unknown };
   expect(render({ hidden: true })).toBeUndefined();
   expect(() => render({ bad: true })).toThrow('render failed');
   expect(content(render({}))).toBe('ok');
 });
-it('decodes JSX entities once while preserving expression strings and whitespace', () => {
-  const { output } = execute(`export const output=<p title="&amp;lt;">&amp;lt;{'&lt;'}
+it('decodes JSX entities once while preserving expression strings and whitespace', async () => {
+  const { output } = (await execute(`export const output=<p title="&amp;lt;">&amp;lt;{'&lt;'}
     <b> spaced </b>
     after
-  </p>;`) as { output: Markup };
+  </p>;`)) as { output: Markup };
   expect(output.props.title).toBe('&lt;');
   expect(content(output)).toBe('&lt;&lt; spaced after');
 });
-it('preserves lone surrogates in expression strings after parsing', () => {
-  const { output } = execute(String.raw`export const output=<p>{'\uD800'}{'\\ud800'}</p>;`) as {
-    output: Markup;
-  };
+it('preserves lone surrogates in expression strings after parsing', async () => {
+  const { output } = (await execute(
+    String.raw`export const output=<p>{'\uD800'}{'\\ud800'}</p>;`,
+  )) as { output: Markup };
   expect(content(output)).toBe('\uD800' + '\\ud800');
 });
-it('treats hyphenated JSX names as intrinsic tags regardless of their first letter', () => {
-  const { output } = execute(`const X=7,widget=4;export const output=<X-widget title="value"/>;`);
+it('treats hyphenated JSX names as intrinsic tags regardless of their first letter', async () => {
+  const { output } = await execute(
+    `const X=7,widget=4;export const output=<X-widget title="value"/>;`,
+  );
   expect(output).toEqual({ tag: 'X-widget', props: { title: 'value' } });
 });
 it.each(['key', 'ref', 'innerHTML'])(
@@ -322,21 +318,12 @@ it('reports original source locations and content in usable source maps', () => 
 
 // JSX text, whitespace and entity handling must agree with the standard automatic transform.
 const reference = (source: string) => {
-  const js = transformSync(source, {
-    loader: 'tsx',
-    format: 'cjs',
-    target: 'es2022',
-    jsx: 'automatic',
-    jsxImportSource: 'reference',
-  }).code;
   const stub = {
     jsx: (tag: unknown, props: Record<string, unknown>) => ({ tag, props }),
     jsxs: (tag: unknown, props: Record<string, unknown>) => ({ tag, props }),
     Fragment: 'fragment',
   };
-  const module = { exports: {} as Record<string, unknown> };
-  runInNewContext(js, { require: () => stub, exports: module.exports, module });
-  return module.exports;
+  return executeModule(source, stub, 'reference.tsx');
 };
 it.each([
   ['line breaks and indentation', `<p>\n  Hello  <b>world</b>\n  {m.x}\n  tail\n</p>`],
@@ -349,9 +336,9 @@ it.each([
   ['blank lines and trailing spaces', `<p>\n\n  first   \n\n  second\n\n</p>`],
   ['text around nested elements', `<ul>\n  <li>one</li> two\n  <li>three</li>\n</ul>`],
   ['numbers and booleans as children', `<p>{0}{false}{null}{'x'}{1.5}</p>`],
-])('agrees with the automatic JSX transform on %s', (_name, markup) => {
-  const exports = execute(`export const render=view(m=>${markup});`);
-  const expected = reference(`export const render = (m) => ${markup};`) as {
+])('agrees with the automatic JSX transform on %s', async (_name, markup) => {
+  const exports = await execute(`export const render=view(m=>${markup});`);
+  const expected = (await reference(`export const render = (m) => ${markup};`)) as {
     render: (m: object) => unknown;
   };
   const render = exports.render as (m: object) => unknown;
@@ -656,8 +643,8 @@ it('marks a named snapshot getter once at its declaration, preserving its receiv
   expect(code.match(/\.captured\(/gu)).toHaveLength(1);
 });
 
-it('named getter metadata does not read properties early or lose inferred function names', () => {
-  const exports = execute(`const Row = p => p;
+it('named getter metadata does not read properties early or lose inferred function names', async () => {
+  const exports = await execute(`const Row = p => p;
     export const L = view(m => {
       const read = () => m.value;
       return <Row read={read}/>;
@@ -675,8 +662,8 @@ it('named getter metadata does not read properties early or lose inferred functi
   expect(reads).toBe(1);
 });
 
-it('named getter metadata uses declaration scope even when the prop site shadows its inputs', () => {
-  const exports = execute(`const Row = p => p;
+it('named getter metadata uses declaration scope even when the prop site shadows its inputs', async () => {
+  const exports = await execute(`const Row = p => p;
     export const L = view(m => {
       const read = () => m.value;
       { const m = { value: 'shadow' }; return <Row read={read} other={m.value}/>; }

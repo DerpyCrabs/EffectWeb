@@ -1,24 +1,17 @@
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname } from 'node:path';
-import { transformSync } from 'esbuild';
+import { transpile } from './transpile.mjs';
 
 const require = createRequire(import.meta.url);
 const upstream = dirname(require.resolve('@ant-design/icons-svg/package.json'));
 const directory = process.argv[2] ?? 'packages/antd-icons/dist';
 mkdirSync(`${directory}/icons`, { recursive: true });
 
-const transpile = (source) =>
-  transformSync(source, {
-    target: 'es2022',
-    supported: { 'import-attributes': true },
-    format: 'esm',
-    loader: 'ts',
-    tsconfigRaw: { compilerOptions: { verbatimModuleSyntax: true } },
-  }).code;
+const attributes = 'packages/antd-icons/src/attributes.ts';
 writeFileSync(
   `${directory}/attributes.js`,
-  transpile(readFileSync('packages/antd-icons/src/attributes.ts', 'utf8')),
+  transpile(attributes, readFileSync(attributes, 'utf8')),
 );
 
 // Geometry ships as data; the shared icon factory builds the markup once per icon.

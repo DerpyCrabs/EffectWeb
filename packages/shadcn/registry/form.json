@@ -4,7 +4,7 @@
   "type": "registry:ui",
   "title": "Form",
   "dependencies": [
-    "@effectweb/base-ui@0.17.0"
+    "@effectweb/base-ui@0.18.0"
   ],
   "registryDependencies": [
     "@effectweb/types",
