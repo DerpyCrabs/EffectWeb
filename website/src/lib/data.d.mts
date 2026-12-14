@@ -8,8 +8,10 @@ export interface Page {
 }
 export interface RenderedPage extends Page {
   readonly slug: string;
+  readonly section?: string;
+  readonly exportCount?: number;
   readonly html: string;
-  readonly headings: readonly { id: string; title: string }[];
+  readonly headings: readonly { id: string; title: string; entry?: { kind: string } }[];
   readonly previous?: Page;
   readonly next?: Page;
 }
@@ -22,7 +24,6 @@ export interface SearchEntry {
 }
 export interface Site {
   readonly pages: readonly RenderedPage[];
-  readonly groups: readonly string[];
   readonly search: readonly SearchEntry[];
   readonly version: string;
   code(value: string, lang?: string): string;

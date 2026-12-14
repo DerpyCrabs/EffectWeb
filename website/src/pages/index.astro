@@ -1,35 +1,107 @@
 ---
 import Site from '../layouts/Site.astro';
 import Icon from '../components/Icon.astro';
+import PolicyExample from '../components/PolicyExample.astro';
+import '../styles/landing.css';
+
+const instructions = `Start with node_modules/effectweb/docs/README.md and choosing-apis.md in the same folder.
+
+Render JSX rows with list. Pick a policy for overlapping Effects. Test out-of-order replies.`;
+
+const guides = [
+  ['Fix a lint error', 'EW3001 explains how to give each row an identity.', '/docs/compiler/#diagnostic-codes'],
+  ['Reproduce a race', 'Resolve requests in any order with controlledEffect.', '/docs/testing/#control-when-a-request-finishes'],
+  ['Profile one interaction', 'Get a structured report with source locations and reasons for updates.', '/docs/profiling/'],
+];
 ---
 
 <Site
-  title="A UI framework for large TypeScript apps"
-  description="Build browser applications with JSX and Effect. Give developers and coding agents a consistent way to manage state, async work, and cleanup across features."
+  title="Build UIs with Effect and AI coding agents"
+  description="A TypeScript UI framework for Effect 4. Build JSX views with immutable state and scoped Effects. Give coding agents versioned docs, lint diagnostics and testing tools."
   section="home"
 >
   <main id="main" class="landing">
-    <section class="intro">
-      <h1>A UI framework for large <em>TypeScript apps.</em></h1>
-      <div class="intro-copy">
-        <p>Build with JSX and Effect. Each feature defines its state, the work it starts, and when that work ends. Developers and coding agents can follow the same pattern across the application.</p>
-        <div class="hero-actions">
-          <a class="button primary" href="/docs/getting-started/">Get started <Icon name="arrow-right" /></a>
-          <a class="button text-button" href="/docs/why-effectweb/">How EffectWeb works <Icon name="arrow-right" /></a>
-        </div>
+    <section class="hero">
+      <svg class="hero-art" viewBox="0 0 300 380" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+        <defs>
+          <pattern id="grid" width="12" height="12" patternUnits="userSpaceOnUse">
+            <circle cx="2" cy="2" r=".8" fill="#b7c2d9" opacity=".39" />
+          </pattern>
+          <linearGradient id="slab">
+            <stop stop-color="#d4dff8" />
+            <stop offset="1" stop-color="#899bc8" />
+          </linearGradient>
+          <pattern id="hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="skewX(-44)">
+            <path d="M0 0V5" stroke="#374461" stroke-opacity=".42" />
+          </pattern>
+        </defs>
+        <rect width="300" height="380" fill="url(#grid)" />
+        <g transform="translate(78 104) skewY(-12)">
+          {[186, 151, 116].map((width, i) => {
+            const face = `M0 0l38 -39h${width}l-38 39z`;
+            return (
+              <g transform={`translate(0 ${i * 72})`}>
+                {Array.from({ length: 17 }, (_, n) => (
+                  <path d={face} transform={`translate(0 ${(17 - n) * 1.35})`} stroke="#adbae1"
+                    fill="#202533" stroke-width=".7" stroke-opacity={0.24 + n * 0.035} />
+                ))}
+                <path d={face} fill="url(#slab)" stroke="#e3eafe" stroke-width=".7" />
+                <path d={face} fill="url(#hatch)" />
+              </g>
+            );
+          })}
+        </g>
+      </svg>
+      <div class="overline">TypeScript UI framework &nbsp; / &nbsp; Effect 4</div>
+      <h1>Build UIs with Effect<br />and <span>AI coding agents.</span></h1>
+      <p>Write JSX over immutable snapshots. Give each Effect an owner and a lifetime. Your agent can read versioned docs, fix lint errors and test how the UI handles overlapping requests.</p>
+      <div class="hero-actions">
+        <a class="button" href="/docs/getting-started/">Get started <Icon name="arrow-right" /></a>
+        <a href="#agents">Set up your agent <Icon name="arrow-right" /></a>
       </div>
     </section>
-    <section class="agent-example" aria-labelledby="agent-title">
-      <div>
-        <h2 id="agent-title">Feedback an agent can act on.</h2>
-        <p>When an agent renders a list with JSX, the linter asks how to identify each row. Using the chat ID keeps focus on the same conversation when the list changes order.</p>
-        <a class="inline-link" href="/docs/why-effectweb/#testing-with-coding-agents">How we tested coding agents <Icon name="arrow-right" size={14} /></a>
+    <section id="example">
+      <div class="overline">01 &nbsp; / &nbsp; City search</div>
+      <h2>Which requests should run?</h2>
+      <p>You type <code>R</code>, <code>Ro</code>, <code>Rom</code>, then <code>Rome</code> before the first lookup finishes. Switch policies to see which Effects run.</p>
+      <PolicyExample />
+    </section>
+    <section id="agents">
+      <div class="overline">02 &nbsp; / &nbsp; For coding agents</div>
+      <h2>Give your agent the right docs.</h2>
+      <p>The npm package includes its own guides and API reference in Markdown. Add these instructions, then follow the <a href="/docs/agents/">coding agent guide</a>.</p>
+      <div class="agent-setup">
+        <div class="code-block">
+          <div class="code-toolbar">AGENTS.md<button type="button" class="copy-code" aria-label="Copy agent instructions">Copy</button></div>
+          <code>{instructions}</code>
+        </div>
+        <ol>
+          {guides.map(([title, description, href]) => (
+            <li><a href={href}>{title} <Icon name="arrow-right" size={14} /></a><p>{description}</p></li>
+          ))}
+        </ol>
       </div>
-      <div class="diagnostic">
-        <p><a href="/docs/compiler/#diagnostic-codes">EW3001</a> <samp>Do not render JSX with rows.map(render).</samp></p>
-        <div><span>Before</span><code>{'chats.map(chat => <li>{chat.title}</li>)'}</code></div>
-        <div><span>Fix</span><code>{'list(entities(chats), chat => <li>{chat.title}</li>)'}</code></div>
-      </div>
+    </section>
+    <section id="recipes">
+      <div class="overline">03 &nbsp; / &nbsp; Recipes</div>
+      <h2>Everyday UI problems.</h2>
+      <details open>
+        <summary><strong>Editable lists</strong><span>Keep focus on the same row after sorting.</span></summary>
+        <p>Give each row a stable ID. With <code>list(entities(rows), render)</code>, the renderer can move an existing input with its row instead of reusing it for a different item. <a href="/docs/lists/">Render a list <Icon name="arrow-right" size={14} /></a></p>
+      </details>
+      <details>
+        <summary><strong>Form submission</strong><span>Ignore a second click while a save is in progress.</span></summary>
+        <p>Run the save with <code>owner.task('saved', save(values), 'drop')</code>. The view can read the task status to show progress and display a failure. <a href="/docs/tasks/#show-the-status-of-work">Show task status <Icon name="arrow-right" size={14} /></a></p>
+      </details>
+      <details>
+        <summary><strong>Shared data</strong><span>Reuse a request across two views.</span></summary>
+        <p>Give both views the same query cache, query definition and arguments. They can share a pending request and follow the same result. <a href="/docs/queries/">Set up a query <Icon name="arrow-right" size={14} /></a></p>
+      </details>
+      <details>
+        <summary><strong>Generated UI</strong><span>Render a form from a model’s JSON response.</span></summary>
+        <p>Register the components your model can use. The JSON renderer turns the spec into JSX and reports actions to your application, which decides how to handle them. <a href="/docs/integrations/#json-driven-ui">Render a spec <Icon name="arrow-right" size={14} /></a></p>
+      </details>
+      <a class="more" href="/docs/why-effectweb/#when-to-choose-something-else">When to choose something else <Icon name="arrow-right" size={14} /></a>
     </section>
   </main>
 </Site>

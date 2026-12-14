@@ -17,6 +17,12 @@ export function indexPage(html, url) {
     if (name) {
       const attributes = Object.fromEntries(node.attrs.map(({ name, value }) => [name, value]));
       if (name === 'h1') headings++;
+      if ((attributes.class ?? '').split(/\s+/).includes('api-symbol'))
+        assert.equal(
+          node.parentNode?.tagName,
+          'article',
+          `${url}: nested export #${attributes.id}`,
+        );
       if (name === 'title' && !title) title = text(node);
       if (name === 'meta' && attributes.name === 'description' && attributes.content)
         description = true;

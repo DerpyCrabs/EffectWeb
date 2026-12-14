@@ -1,0 +1,105 @@
+---
+import Icon from './Icon.astro';
+
+const inputs = ['R', 'Ro', 'Rom', 'Rome'];
+// Illustrative time units. Each edit arrives one unit after the previous edit.
+const scenarios = [
+  {
+    policy: 'latest-queued',
+    runs: [[0, 4], null, null, [4, 8]],
+    caption: 'Two lookups run. The first finishes, then the latest starts.',
+    check: 'Only R should start immediately. Once it finishes, only Rome should start next.',
+  },
+  {
+    policy: 'queue',
+    runs: [[0, 4], [4, 5.25], [5.25, 6.5], [6.5, 8]],
+    caption: 'All four lookups run in order, even after the input changes.',
+    check: 'Finish the lookups one at a time. Assert that all four run in order, never concurrently.',
+  },
+  {
+    policy: 'replace',
+    runs: [[0, 1], [1, 2], [2, 3], [3, 5]],
+    caption: 'Each edit interrupts the previous Effect. Only the last one finishes.',
+    check: 'Verify that each edit interrupts the previous Effect. All four should start and only Rome should finish.',
+  },
+];
+
+const task = ({ policy, check }: (typeof scenarios)[number]) =>
+  `Read node_modules/effectweb/docs/README.md. Build a city search field with an EffectWeb controller and a JSX view. Run lookups under ['cities'] with the '${policy}' policy. Only show results for the current query.
+
+Use controlledEffect from effectweb/testing. Enter ${inputs.join(', ')} before any lookup finishes. ${check} Check that a stale reply cannot replace current results. Run the tests.`;
+---
+
+<div class="policy-example">
+  <div class="policy-controls">
+    <div role="group" aria-label="Work policy">
+      {scenarios.map(({ policy }, index) => (
+        <button type="button" aria-pressed={index === 0}>{policy}</button>
+      ))}
+    </div>
+    <button type="button" class="replay" aria-label="Replay animation">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+        <path d="M2 7a6 6 0 1 1 1.5 5M2 2v5h5" />
+      </svg>
+      <span>Replay</span>
+    </button>
+  </div>
+  {scenarios.map(({ policy, runs, caption }, index) => (
+    <div class="scenario" hidden={index !== 0}>
+      <div class="trace">
+        <span>Input</span><span>Simulated time <Icon name="arrow-right" size={12} /></span><span>Outcome</span>
+        {runs.map((run, i) => {
+          const stopped = policy === 'replace' && i < inputs.length - 1;
+          const [start, end] = run ?? [i + 1, i + 1];
+          return (
+            <>
+              <code>{inputs[i]}</code>
+              <div class="track" aria-hidden="true" style={`--input:${i};--start:${start};--end:${end}`}>
+                {start > i && <i class="wait" />}
+                {run ? <i class:list={['run', { stopped }]} /> : <i class="skip" />}
+              </div>
+              <code class:list={{ done: run && !stopped }}>{!run ? 'Skipped' : stopped ? 'Stopped' : 'Done'}</code>
+            </>
+          );
+        })}
+      </div>
+      <div class="example-code"><code>owner.<span>run</span>([<b>'cities'</b>], search(input), <b>'{policy}'</b>)</code></div>
+      <div class="explanation">
+        <p>{caption}</p>
+        <a href="/docs/tasks/#policies">All policies <Icon name="arrow-right" size={14} /></a>
+      </div>
+    </div>
+  ))}
+  <details>
+    <summary>Try this task with your coding agent</summary>
+    <div class="code-block">
+      <div class="code-toolbar">Task · TypeScript<button type="button" class="copy-code" aria-label="Copy task">Copy</button></div>
+      <code data-tasks={JSON.stringify(scenarios.map(task))}>{task(scenarios[0])}</code>
+    </div>
+  </details>
+</div>
+
+<script>
+  document.addEventListener('astro:page-load', () => {
+    const example = document.querySelector('.policy-example');
+    if (!example) return;
+    const buttons = example.querySelectorAll<HTMLButtonElement>('[aria-pressed]');
+    const panels = example.querySelectorAll<HTMLElement>('.scenario');
+    const prompt = example.querySelector<HTMLElement>('[data-tasks]')!;
+    const tasks: string[] = JSON.parse(prompt.dataset.tasks!);
+    const replay = () => {
+      const trace = example.querySelector<HTMLElement>('.scenario:not([hidden]) .trace')!;
+      trace.classList.add('playing');
+      for (const animation of trace.getAnimations({ subtree: true })) animation.currentTime = 0;
+    };
+    example.querySelector('.replay')!.addEventListener('click', replay);
+    buttons.forEach((button, index) => {
+      button.addEventListener('click', () => {
+        buttons.forEach((item, i) => item.setAttribute('aria-pressed', String(i === index)));
+        panels.forEach((panel, i) => { panel.hidden = i !== index; });
+        prompt.textContent = tasks[index];
+        replay();
+      });
+    });
+  });
+</script>

@@ -4,19 +4,21 @@ import { createContent } from './content.mjs';
 
 // The site's pages as plain Markdown for the `effectweb` package, so agents and people read the
 // documentation that matches the installed version from `node_modules/effectweb/docs`.
-const markdown = (body) =>
+export const plainMarkdown = (body) =>
   body
     // `// @hide` lines are type-checked by test:docs but not shown on the site either.
     .split('\n')
     .filter((line) => !line.trimEnd().endsWith('// @hide'))
     .join('\n')
     .replace(/^(```\w+) check$/gm, '$1')
-    .replace(/(\]\(|href=")\/docs\/([a-z-]+)\/(#[^)"]*)?/g, '$1$2.md$3')
     .replace(/<p class="api-source"><a href="([^"]+)">Source<\/a><\/p>/g, '[Source]($1)')
     .replace(/<details class="api-signature"><summary>(.*?)<\/summary>\n\n/g, (_, summary) =>
       summary === 'Signature' ? '' : `${summary}:\n\n`,
     )
     .replace(/\n\n<\/details>/g, '');
+
+const markdown = (body) =>
+  plainMarkdown(body).replace(/(\]\(|href=")\/docs\/([a-z-]+)\/(#[^)"]*)?/g, '$1$2.md$3');
 
 export async function writePackageDocs(website, target, declarationsRoot) {
   const pages = await createContent(website, declarationsRoot);

@@ -2,6 +2,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { parse } from 'yuku';
+import { examples } from './api-examples.mjs';
 import { reasons } from './reasons.mjs';
 import { apiCoverageProblems } from './api-coverage.mjs';
 
@@ -89,24 +90,14 @@ export const modules = [
 ];
 // Reference pages, each listing one or more entry points. `categories` groups a single
 // entry point's exports under topic headings; every export must appear in one.
-/** @type {{ slug: string, title: string, description: string, entries: string[], categories?: [string, string[]][], internal?: boolean, icons?: boolean }[]} */
+/** @type {{ slug: string, section: string, title: string, description: string, entries: string[], categories?: [string, string[]][], internal?: boolean, icons?: boolean }[]} */
 export const referencePages = [
   {
-    slug: 'base-ui',
-    title: '@effectweb/base-ui',
-    description: 'Headless UI parts and controllers.',
-    entries: ['@effectweb/base-ui'],
-  },
-  {
-    slug: 'shadcn',
-    title: '@effectweb/shadcn',
-    description: 'shadcn/ui components on native elements.',
-    entries: ['@effectweb/shadcn'],
-  },
-  {
     slug: 'runtime',
+    section: 'Runtime',
     title: 'effectweb',
-    description: 'Every export of the main package, grouped by topic.',
+    description:
+      'Build JSX views, keep state with its owner and run Effects that stop when the feature closes.',
     entries: ['effectweb'],
     categories: [
       ['Views', ['view', 'View', 'Send', 'JSX']],
@@ -166,26 +157,33 @@ export const referencePages = [
   },
   {
     slug: 'advanced',
+    section: 'Runtime',
     title: 'effectweb/advanced',
-    description: 'Building blocks for adapters and custom render comparison.',
+    description:
+      'Connect an external store, share unchanged data or skip an expensive render after measuring it.',
     entries: ['effectweb/advanced'],
   },
   {
     slug: 'testing',
+    section: 'Runtime',
     title: 'effectweb/testing',
-    description: 'Helpers for testing views, programs and cancellation.',
+    description:
+      'Drive a view with test data, control when a request finishes and verify cancellation.',
     entries: ['effectweb/testing'],
   },
   {
     slug: 'profiling',
+    section: 'Runtime',
     title: 'effectweb/profiling',
-    description: 'Opt-in performance capture, bounded reports and source attribution.',
+    description: 'Find the source of a slow update and inspect the messages that changed a model.',
     entries: ['effectweb/profiling'],
   },
   {
     slug: 'query',
+    section: 'Data and UI',
     title: '@effectweb/query',
-    description: 'Cached server data, grouped by topic.',
+    description:
+      'Share server data across views. Give each request an identity, decide how long it stays fresh and refresh it after edits.',
     entries: ['@effectweb/query'],
     categories: [
       [
@@ -209,9 +207,27 @@ export const referencePages = [
     ],
   },
   {
+    slug: 'base-ui',
+    section: 'Data and UI',
+    title: '@effectweb/base-ui',
+    description:
+      'Compose unstyled controls with a shared handle for state, focus and keyboard interaction.',
+    entries: ['@effectweb/base-ui'],
+  },
+  {
+    slug: 'shadcn',
+    section: 'Data and UI',
+    title: '@effectweb/shadcn',
+    description:
+      'Build forms, menus and dialogs with native elements, EffectWeb state and Tailwind CSS.',
+    entries: ['@effectweb/shadcn'],
+  },
+  {
     slug: 'compiler',
+    section: 'Tooling and adapters',
     title: 'Compiler packages',
-    description: 'The compiler, the Vite plugin and the lint preset.',
+    description:
+      'Compile JSX with Vite or a custom build tool and report diagnostics while editing.',
     entries: [
       '@effectweb/compiler',
       '@effectweb/compiler/vite',
@@ -222,8 +238,9 @@ export const referencePages = [
   },
   {
     slug: 'integrations',
+    section: 'Tooling and adapters',
     title: 'Integration packages',
-    description: 'Router, form, table, Keycloak and JSON-render adapters.',
+    description: 'Connect routes, forms, tables, sign-in and model-generated UI to your views.',
     entries: [
       '@effectweb/tanstack-router',
       '@effectweb/tanstack-form',
@@ -235,8 +252,9 @@ export const referencePages = [
   },
   {
     slug: 'icons',
+    section: 'Data and UI',
     title: 'Icon packages',
-    description: 'Lucide and Ant Design icon packages.',
+    description: 'Import one icon at build time or load a Lucide view by name with an Effect.',
     entries: [
       '@effectweb/lucide/types',
       '@effectweb/lucide/dynamic',
@@ -352,13 +370,15 @@ export function createApi(root, declarationsRoot) {
     }
     return [...found];
   }
-  const describe = ([pkg, entry, importPath], symbols, level) => {
+  const usedExamples = new Set();
+  const describe = (entries, [pkg, entry, importPath], symbols, level) => {
     const heading = '#'.repeat(level);
     let body = '';
     for (const [name, symbol] of symbols) {
       if (!symbol) throw new Error(`Unresolved public export ${importPath}:${name}`);
       body += `${heading} \`${name}\`\n\n`;
       if (symbol.external) {
+        entries.push({ name, importPath, kind: 'Re-export' });
         body += `${reasons[name] ?? `Re-exported from \`${symbol.external}\`.`} [Upstream documentation](${upstream[symbol.external] ?? 'https://github.com/DerpyCrabs/EffectWeb'}).\n\n`;
         continue;
       }
@@ -374,7 +394,22 @@ export function createApi(root, declarationsRoot) {
         .map((l) => l.replace(/^\s*\* ?/, ''))
         .join('\n')
         .trim();
-      const isType = /(?:interface|type |namespace)/.test(snippets[0].slice(0, 65));
+      // JSDoc can name an HTML element literally. Keep it as inline code in both
+      // Markdown and HTML so an opening tag cannot swallow subsequent exports.
+      const description = doc?.replace(/`[^`]*`|<\/?[a-zA-Z][\w-]*>/g, (text) =>
+        text.startsWith('<') ? '`' + text + '`' : text,
+      );
+      const declaration = first.declaration ?? first;
+      const isType = [
+        'TSInterfaceDeclaration',
+        'TSTypeAliasDeclaration',
+        'TSModuleDeclaration',
+      ].includes(declaration.type);
+      const kind = isType
+        ? 'Type'
+        : declaration.type === 'TSDeclareFunction'
+          ? 'Function'
+          : 'Value';
       // A symbol re-exported from another workspace package keeps that package's rationale.
       const origin =
         declarationsRoot === undefined
@@ -389,9 +424,15 @@ export function createApi(root, declarationsRoot) {
         reasons[`${importPath}:${name}`] ??
         (originPath && reasons[`${originPath}:${name}`]) ??
         reasons[name] ??
-        doc;
+        description;
       if (!why && !isType) throw new Error(`Missing API rationale: ${importPath}:${name}`);
+      entries.push({ name, importPath, kind, description: why });
       if (why) body += why + '\n\n';
+      const exampleKey = `${importPath}:${name}`;
+      if (examples[exampleKey]) {
+        body += '```tsx\n' + examples[exampleKey] + '\n```\n\n';
+        usedExamples.add(exampleKey);
+      }
       body +=
         '<details class="api-signature"><summary>Signature</summary>\n\n```ts\n' +
         snippets.join('\n') +
@@ -436,8 +477,24 @@ export function createApi(root, declarationsRoot) {
     return body;
   };
   const notes = {
+    '@effectweb/base-ui':
+      'For a dialog, [create a handle](#createdialog), give it to the [trigger](#dialogtrigger) and [popup](#dialogpopup), then dispose it with the owner. See [the complete dialog](/docs/base-ui/#handles-and-parts) or [browse component families](/docs/base-ui/#families).',
+    'effectweb/testing':
+      'Use [renderView](#renderview) to inspect a view, [controlledEffect](#controlledeffect) to hold a request open or [testHost](#testhost) to drive a program. [Run a cancellation test](/docs/agents/#verify-the-request-order).',
+    'effectweb/profiling':
+      'Enable development profiling before starting a capture. [Read a profile](/docs/profiling/#read-the-report) or [inspect message history](/docs/profiling/#inspect-a-program-and-travel-through-history).',
+    'effectweb/advanced':
+      'Start with [projectionSource](#projectionsource) for a mutable store. For expensive views, [profile the interaction](/docs/profiling/) before adding [memoView](#memoview).',
+    '@effectweb/query':
+      'Define a [query](#query), give it a [cache](#querycache) and subscribe in a view with [querySource](#querysource). [Show a loading state](/docs/queries/#show-the-result).',
     '@effectweb/shadcn':
-      'Family modules such as `@effectweb/shadcn/button` export the same components. `@effectweb/shadcn/cn` exports the class helpers. Import `@effectweb/shadcn/theme.css` after Tailwind and include the package in Tailwind’s sources; see [shadcn/ui components](/docs/shadcn/).',
+      'Start with a [button](#button) or a [settings dialog](/docs/shadcn/#a-settings-dialog). Family modules such as `@effectweb/shadcn/button` export the same components. `@effectweb/shadcn/cn` exports the class helpers. Import `@effectweb/shadcn/theme.css` after Tailwind and include the package in Tailwind’s sources; see [shadcn/ui components](/docs/shadcn/).',
+    '@effectweb/compiler':
+      'For a Vite app, use the [plugin](#effectweb) and the [lint preset](/docs/compiler/#lint-setup). Use [compile](#compile) when integrating a different build tool.',
+    '@effectweb/tanstack-router':
+      'Start with [createRouter](#createrouter), then [mount the router](#mountrouter). For model-generated views, jump to the [JSON renderer](#renderer).',
+    '@effectweb/lucide/types':
+      'For a fixed icon, use a [per-icon import](/docs/integrations/#icons). When the name arrives at runtime, use [loadIcon](#loadicon).',
     '@effectweb/compiler/lint-preset':
       'For JSON configuration, extend `./node_modules/@effectweb/compiler/dist/oxlint-preset.json` instead.',
     '@effectweb/tanstack-table':
@@ -466,6 +523,7 @@ export function createApi(root, declarationsRoot) {
     return text + '\n\n';
   };
   const pages = referencePages.map((spec) => {
+    const entries = [];
     const selected = spec.entries.map((name) => {
       const module = modules.find(([, , importPath]) => importPath === name);
       if (!module) throw new Error(`Unknown reference entry: ${name}`);
@@ -478,25 +536,26 @@ export function createApi(root, declarationsRoot) {
       const listed = spec.categories.flatMap(([, names]) => names);
       for (const name of symbols.keys())
         if (!listed.includes(name)) throw new Error(`Uncategorized export ${module[2]}:${name}`);
-      body += intro(module);
+      if (spec.slug !== 'runtime') body += intro(module);
       for (const [category, names] of spec.categories) {
         for (const name of names)
           if (!symbols.has(name)) throw new Error(`Unknown export ${module[2]}:${name}`);
         body +=
           `## ${category}\n\n` +
           describe(
+            entries,
             module,
             names.map((name) => [name, symbols.get(name)]),
             3,
           );
       }
     } else if (selected.length === 1) {
-      body += intro(selected[0]) + describe(selected[0], symbolsOf(selected[0]), 2);
+      body += intro(selected[0]) + describe(entries, selected[0], symbolsOf(selected[0]), 2);
     } else {
       for (const module of selected)
         body +=
           `## ${module[2]}\n\n${module[3]} ${intro(module)}` +
-          describe(module, symbolsOf(module), 3);
+          describe(entries, module, symbolsOf(module), 3);
     }
     if (spec.icons)
       body +=
@@ -521,6 +580,8 @@ export function createApi(root, declarationsRoot) {
         '### Native compiler packages\n\nThe five `@effectweb/native-*` packages contain the compiler binary for each platform and are installed as optional dependencies. They have no JavaScript API.\n\n';
     }
     return {
+      entries,
+      section: spec.section,
       title: spec.title,
       description: spec.description,
       group: 'API reference',
@@ -536,5 +597,8 @@ export function createApi(root, declarationsRoot) {
           : 'website/lib/api.mjs',
     };
   });
+  for (const key of Object.keys(examples)) {
+    if (!usedExamples.has(key)) throw new Error(`No public export for example ${key}`);
+  }
   return { pages };
 }

@@ -5,7 +5,7 @@ export const reasons = {
   Source:
     'The observation contract: read the current immutable model and subscribe to publications. Adapters implement this so views do not need to understand their mutable stores.',
   ModelFields:
-    'The model an owner, component or program publishes for the state it was given: a result field declared with AsyncResult.initial<Value, Error>() holds every outcome, so later successes and failures fit without a type annotation.',
+    'The model an owner, component or program publishes for the state it was given: a result field declared with `AsyncResult.initial<Value, Error>()` holds every outcome, so later successes and failures fit without a type annotation.',
   ModelOwner:
     'The controller contract for immutable reads, field updates, task keys, owned resources, and teardown. Its methods keep work and publication at the same ownership boundary.',
   QueryCache:
@@ -13,25 +13,25 @@ export const reasons = {
   byKey:
     'Declare the streams needed by the current model. A key keeps its resource until it disappears. Include changing inputs in the key to restart a stream. See the task guide for examples.',
   RunPolicy:
-    'Choose what a new request does to work already running in its key: replace, drop, queue, latest-queued, or parallel. See the task guide for policy tradeoffs.',
-  View: 'A reusable presentation definition with model and message types. A view with a message type is the root of a component, program or mount; a child that needs the dispatcher takes send as a prop.',
-  JSX: 'The TypeScript namespace describing renderable elements, intrinsic attributes, native events, and component placement. Use JSX.Element when accepting children.',
-  view: 'Define presentation as a pure function of an immutable model and an optional message dispatcher. Use it for reusable UI without allocating state or work during rendering.',
-  list: 'Give rows a stable identity so focus, local component state, DOM resources, and running tasks follow the right entity through edits and reordering. Use entities for id fields, an explicit identity function for other keys, or sequence for positional content.',
+    'Choose what happens when two requests share a key. Use `replace` for search, `drop` for duplicate submits, `queue` for ordered writes and `latest-queued` to keep just the newest waiting update. Only `run` accepts `parallel`. [Compare policies](/docs/tasks/#policies)',
+  View: 'Use `View<Model, Message>` to type a view passed as an argument. Omit the message type for a view that only reads props. [Passing children](/docs/views/#props-and-children)',
+  JSX: 'Use `JSX.Element` for renderable children. The namespace also contains native element attributes, event types and component placement rules.',
+  view: 'Turn an immutable snapshot into JSX. Use `view` when the parent supplies all the data. Choose [component](/docs/api-runtime/#component) if each placement needs its own state.',
+  list: 'Render one row per item. A stable key keeps the same input and its focus attached to the item when rows move. For a field other than `id`, pass `list(rows, row => row.code, render)`. [Choosing a key](/docs/lists/#choosing-a-key)',
   observe:
-    'Place a Source inside a view and let the renderer own the subscription. Use it for clocks, query results, and projected external state; observations are released when their placement disappears.',
+    'Subscribe to one source inside a view. Only this placement follows its updates. Removing it also removes the subscription.',
   mount:
-    'Attach a view to a DOM parent with its input: a program or other Source (its send receives the view’s messages), or fixed props. Dispose the returned mount; choose makeMount inside an Effect scope.',
+    'Attach a view to a DOM node with fixed props or a source. Dispose the returned mount to remove it. Use [makeMount](/docs/api-runtime/#makemount) inside an Effect scope.',
   makeMount:
     'Attach a view and register its teardown with the surrounding Effect scope. Use it in an application entry point so interruption also unmounts the UI.',
   Portal:
     'Render children into another DOM element while retaining the originating view lifetime. Use it for overlays or UI that must escape an ancestor’s layout.',
   domMount:
-    'Own imperative element setup and cleanup with the element. Declare the setup once outside a view; replacing its identity replaces its lifetime.',
+    'Run imperative setup when an element appears. Define the binding once so another render keeps the same lifetime. Return a cleanup function to release resources on removal. [DOM bindings](/docs/dom/)',
   domBinding:
     'Keep a stable DOM resource while its immutable input changes. The setup receives an input getter; return an update method when a widget needs explicit updates.',
   available:
-    'Read the latest successful value, including data retained during a refresh or after a failed refresh. Render it next to resourceError and result.waiting, so old data stays visible.',
+    'Keep the last success on screen while the next request runs. Before the first success, `available` returns `undefined`. Show `resourceError` alongside the retained value.',
   resourceError:
     'Turn a failed AsyncResult into a display message. Use the full Cause when error recovery needs typed detail.',
   errorBoundary:
@@ -43,13 +43,13 @@ export const reasons = {
   sequence:
     'Declare that row identity is positional. Use for static or append-only presentation; editable and filtered entity rows need a domain key.',
   component:
-    'Own state per UI placement. Pass an owner factory for local fields and Effects, or define pure message transitions.',
+    'Keep state local to one placement. Each favorite button below has its own `saved` field. Removing the button releases its state. [Local fields](/docs/components/#local-fields)',
   ComponentOwner:
     'The owner passed to a fields component’s view factory: read, patch, run, task, cancel, awaitIdle and own, typed by its local fields. It is a DisposableOwner, so observeQuery and other owned resources work inside a component.',
   controllerView:
     'Create a controller from props, expose its methods as model.actions, and dispose it with the placement. Use when one feature needs named actions, services, and state beyond a local component.',
   modelOwner:
-    'Own an immutable model, keyed work, and resources behind named controller methods. Use patch and edit to publish data, run for work and task for work whose AsyncResult the view shows, and dispose or close at the boundary.',
+    'Use an owner when several views share a model. Expose named actions, publish changes with `patch` and release the owner when the feature closes. [Write a controller](/docs/controllers/#write-a-controller)',
   program:
     'Run a pure message-to-transition function with owned commands. Use when transitions benefit from exhaustive message unions and direct unit tests; pass context when commands require services. Without commands, use modelOwner.',
   mapSource:
@@ -192,7 +192,7 @@ Object.assign(reasons, {
     'An observable model with a typed message dispatcher and disposal. Views read the source while events submit messages to its pure update function.',
   RunningProgram:
     'A program with awaited teardown and settlement. Use awaitIdle and close at controller and test boundaries.',
-  Send: 'The typed message dispatcher accepted by a view. A message union makes permitted interactions explicit and allows exhaustive update handling.',
+  Send: 'Type a callback that dispatches one of the messages your parent accepts. For a single action such as choosing a city, a function prop is often enough.',
   Transition:
     'The output of a pure update: the next model plus optional commands and cancellation requests. This makes state transitions independently testable.',
   OwnedRun:

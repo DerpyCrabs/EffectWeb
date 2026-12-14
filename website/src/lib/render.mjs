@@ -46,15 +46,42 @@ export async function createRenderer() {
     env.ids.set(base, count);
     const id = count === 1 ? base : `${base}-${count}`;
     tokens[idx].attrSet('id', id);
-    if (tokens[idx].tag === 'h2') env.headings?.push({ id, title });
-    if (tokens[idx].tag === 'h3') env.subheadings?.push({ id, title });
+    const heading = { id, title };
+    if (tokens[idx].tag === 'h2') env.headings?.push(heading);
+    if (tokens[idx].tag === 'h3') env.subheadings?.push(heading);
+    const entry = env.entries?.[env.entryIndex];
+    if (entry && tokens[idx + 1].content === '`' + entry.name + '`') {
+      env.entryIndex++;
+      heading.entry = entry;
+      tokens[idx].attrSet('class', 'api-symbol');
+      tokens[idx].attrSet('data-module', entry.importPath);
+      tokens[idx].meta = entry;
+      return (
+        self.renderToken(tokens, idx, _options) +
+        `<a href="#${id}" aria-label="Link to ${escape(title)}">`
+      );
+    }
     return self.renderToken(tokens, idx, _options);
+  };
+  md.renderer.rules.heading_close = (tokens, idx, options, env, self) => {
+    const entry = tokens[idx - 2].meta;
+    const close = self.renderToken(tokens, idx, options);
+    if (!entry) return close;
+    let suffix = `</a><span class="symbol-kind">${entry.kind}</span>`;
+    if (entry.kind !== 'Re-export' && entry.name !== 'default') {
+      const type = entry.kind === 'Type' ? 'type ' : '';
+      const statement = `import ${type}{ ${entry.name} } from '${entry.importPath}';`;
+      suffix += `<button type="button" class="copy-import" data-import="${escape(statement)}" title="${escape(statement)}" aria-label="Copy import for ${escape(entry.name)}">Copy import</button>`;
+    }
+    return suffix + close;
   };
   return {
     /** Render a page body; returns its HTML and the h2/h3 headings for the contents list. */
-    page(body) {
-      const env = { headings: [], subheadings: [] };
+    page(body, entries) {
+      const env = { headings: [], subheadings: [], entries, entryIndex: 0 };
       const html = md.render(body, env);
+      if (entries && env.entryIndex !== entries.length)
+        throw new Error(`Missing reference heading for ${entries[env.entryIndex].name}`);
       return { html, headings: env.headings, subheadings: env.subheadings };
     },
     /** Render one code block. */

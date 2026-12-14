@@ -17,113 +17,150 @@ export async function createContent(root, declarationsRoot) {
   };
   const start = 'Start here';
   await file(
-    'why-effectweb',
-    'Why EffectWeb',
-    'What EffectWeb is for, and what it does not do.',
+    'getting-started',
+    'Getting started',
+    'Set up Vite and TypeScript, mount a counter and check your first JSX view.',
     start,
   );
   await file(
-    'getting-started',
-    'Getting started',
-    'Install EffectWeb and build a first app.',
+    'agents',
+    'Coding agents',
+    'Give an agent the right API, a concrete task and a test for overlapping requests.',
+    start,
+  );
+  await file(
+    'why-effectweb',
+    'Why EffectWeb',
+    'Decide whether the ownership model fits your UI, team and deployment target.',
     start,
   );
   await file(
     'concepts',
     'Core concepts',
-    'How views, state and Effects fit together in an app.',
+    'Follow an action from a button click to an immutable snapshot and a DOM update.',
     start,
   );
   await file(
     'choosing-apis',
-    'Which API to use',
-    'Find the API for what you want to build.',
+    'Choose an API',
+    'Start with a UI task and find the smallest API that covers it.',
     start,
   );
-  const guides = 'Guides';
   await file(
-    'base-ui',
-    'Headless Base UI',
-    'Compose headless UI parts with explicit controllers.',
-    guides,
+    'from-react',
+    'Coming from React',
+    'Translate props, local state, effects and list keys into EffectWeb.',
+    start,
   );
+
+  const ui = 'Building views';
   await file(
     'views',
     'Views and JSX',
-    'Write views, pass children, handle events and report actions to the parent.',
-    guides,
-  );
-  await file('lists', 'Lists', 'Render rows that keep their state when other rows change.', guides);
-  await file('components', 'Components', 'Keep state for one place on the page.', guides);
-  await file(
-    'controllers',
-    'Controllers',
-    'Share state and actions across the views of a feature.',
-    guides,
+    'Turn a snapshot into JSX and send an action back to the owner.',
+    ui,
   );
   await file(
-    'tasks',
-    'Async work',
-    'Run Effects under keys, choose what happens when requests overlap, and cancel safely.',
-    guides,
+    'lists',
+    'Lists and identity',
+    'Keep focus, drafts and local state on the right row when a list changes.',
+    ui,
   );
-  await file('queries', 'Server data', 'Load, cache, refresh and paginate server data.', guides);
   await file(
-    'live',
-    'Live data',
-    'Refresh data while preserving row identity and the reader’s place.',
-    guides,
+    'components',
+    'Components',
+    'Give each placement its own fields or message handler.',
+    ui,
   );
   await file(
     'forms',
     'Forms',
-    'Small forms with controlled inputs, large forms with validation.',
-    guides,
+    'Handle controlled inputs, validation and larger forms with TanStack Form.',
+    ui,
   );
   await file(
-    'shadcn',
-    'shadcn/ui components',
-    'Native elements with shadcn/ui styling and EffectWeb state.',
-    guides,
+    'dom',
+    'DOM bindings',
+    'Focus an input or attach a widget for as long as its element exists.',
+    ui,
   );
-  await file('dom', 'DOM', 'Focus, measure and attach libraries to elements.', guides);
   await file(
     'dom-measurement',
     'DOM measurements',
-    'Coordinate owned geometry reads before writes.',
-    guides,
+    'Read geometry across bindings before writing layout changes.',
+    ui,
+  );
+
+  const data = 'State and Effects';
+  await file(
+    'controllers',
+    'Controllers',
+    'Share a model and named actions across the views of a feature.',
+    data,
   );
   await file(
-    'profiling',
-    'Profiling for agents',
-    'Find expensive updates with bounded source-attributed reports.',
-    guides,
+    'tasks',
+    'Async work',
+    'Choose which requests run, display their results and stop work on disposal.',
+    data,
   );
-  await file('services', 'App setup', 'Mount the app, provide services and handle errors.', guides);
   await file(
-    'testing',
-    'Testing',
-    'Test views, messages and request races without timing guesses.',
-    guides,
+    'queries',
+    'Server data',
+    'Share requests across views, cache responses and invalidate them after edits.',
+    data,
   );
-  const more = 'More';
   await file(
-    'from-react',
-    'Coming from React',
-    'React patterns and their EffectWeb equivalents.',
-    more,
+    'live',
+    'Live data',
+    'Refresh a list without losing row identity or the reader’s place.',
+    data,
+  );
+  await file(
+    'services',
+    'App setup',
+    'Mount the app in an Effect scope, provide services and handle render failures.',
+    data,
+  );
+
+  const packages = 'UI packages';
+  await file(
+    'base-ui',
+    'Headless Base UI',
+    'Share a controller between unstyled triggers, panels and controls.',
+    packages,
+  );
+  await file(
+    'shadcn',
+    'shadcn/ui',
+    'Install styled components or copy their source into your project.',
+    packages,
   );
   await file(
     'integrations',
     'Integrations',
-    'Routing, tables, authentication, JSON-driven UI and icons.',
-    more,
+    'Connect routes, forms, tables, authentication, JSON-driven UI and icons.',
+    packages,
+  );
+
+  const tools = 'Testing and tools';
+  await file(
+    'testing',
+    'Testing',
+    'Test views, messages and request races by controlling when work completes.',
+    tools,
+  );
+  await file(
+    'profiling',
+    'Profiling for agents',
+    'Trace one interaction to the views, projections and DOM operations it triggered.',
+    tools,
   );
   await file(
     'compiler',
     'Compiler and lint',
-    'Build setup, lint rules and every diagnostic code.',
-    more,
+    'Configure JSX compilation and resolve diagnostics by code.',
+    tools,
   );
   const api = createApi(root, declarationsRoot);
   for (const page of api.pages) {
@@ -136,11 +173,6 @@ export async function createContent(root, declarationsRoot) {
       if (formatted.errors.length) throw new Error(`Invalid declaration in ${page.title}`);
       page.body = page.body.replace(block[0], '```ts\n' + formatted.code + '```');
     }
-    // Short signatures are shown directly; long ones stay collapsed.
-    page.body = page.body.replace(
-      /<details class="api-signature"><summary>Signature<\/summary>\n\n(```ts\n([\s\S]*?)```)\n\n<\/details>/g,
-      (whole, block, code) => (code.trimEnd().split('\n').length <= 8 ? block : whole),
-    );
   }
   pages.push(...api.pages);
   return pages;

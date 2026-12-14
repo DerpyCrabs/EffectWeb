@@ -30,6 +30,16 @@ it('keeps duplicate anchor, nested code and production asset validation', () => 
   expect(() => indexPage(page('<h1>Second</h1>'), '/')).toThrow('must have one h1');
 });
 
+it('rejects a literal dialog that hides later API exports', () => {
+  const symbol = '<h2 class="api-symbol" id="toast">Toast</h2>';
+  expect(() => indexPage(page(`<article>A modal <dialog>.${symbol}</article>`), '/')).toThrow(
+    'nested export #toast',
+  );
+  expect(
+    indexPage(page(`<article>A modal &lt;dialog&gt;.${symbol}</article>`), '/').ids.has('toast'),
+  ).toBe(true);
+});
+
 it('decodes HTML entities in anchor and link attributes', () => {
   const result = indexPage(page('<h2 id="a&amp;b">Encoded</h2><a href="#a%26b">Jump</a>'), '/');
   expect(result.ids.has('a&b')).toBe(true);

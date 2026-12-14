@@ -1,79 +1,88 @@
 ---
 import Site from '../../../layouts/Site.astro';
-import { repo, site } from '../../../lib/data.mjs';
+import { repo, site, type RenderedPage } from '../../../lib/data.mjs';
 import Icon from '../../../components/Icon.astro';
 
 export async function getStaticPaths() {
   const { pages } = await site();
   return pages.map((page) => ({ params: { slug: page.slug }, props: { page } }));
 }
+interface Props { page: RenderedPage }
 const { page } = Astro.props;
-const { pages, groups, version } = await site();
+const { pages, version } = await site();
+const api = page.group === 'API reference';
+const navigation = Map.groupBy(
+  pages.filter((p) => (p.group === 'API reference') === api),
+  (p) => p.section ?? p.group,
+);
 ---
 
-<Site
-  title={page.title}
-  description={page.description}
-  section={page.group === 'API reference' ? 'api' : 'docs'}
->
+<Site title={page.title} description={page.description} section={api ? 'api' : page.slug === 'agents' ? 'agents' : 'docs'}>
   <div class="docs-layout">
     <aside class="docs-sidebar" aria-label="Documentation navigation">
-      <div class="sidebar-version">Documentation <span>v{version}</span></div>
+      <div class="sidebar-version">{api ? 'API reference' : 'Documentation'} <span>v{version}</span></div>
       {
-        groups.map((group) => (
-          <details class="nav-group" open={group === page.group || group !== 'API reference'}>
-            <summary>{group}</summary>
-            {pages
-              .filter((p) => p.group === group)
-              .map((p) => (
-                <a href={p.url} aria-current={p.url === page.url ? 'page' : undefined}>
-                  {p.title}
-                </a>
-              ))}
+        Array.from(navigation, ([label, items]) => (
+          <details class="nav-group" open>
+            <summary>{label}</summary>
+            {items.map((p) => (
+              <a href={p.url} aria-current={p.url === page.url ? 'page' : undefined}>
+                {p.title}
+              </a>
+            ))}
           </details>
         ))
       }
+      <a class="sidebar-link" href={api ? '/docs/choosing-apis/' : '/docs/api-runtime/'}>
+        {api ? 'Choose an API' : 'API reference'} <Icon name="arrow-right" size={14} />
+      </a>
     </aside>
     <main id="main" class="doc-main">
-      <div class="doc-breadcrumb">{page.group} <span>/</span> {page.title}</div>
-      <article class="prose">
-        <h1>{page.title}</h1>
-        <p class="doc-description">{page.description}</p>
+      <article class:list={['prose', { reference: api }]}>
+        <header class="doc-title">
+          <div class="doc-tools">
+            <span>{page.group}</span>
+            <a data-astro-reload href={page.url + 'index.md'}>Markdown <Icon name="arrow-up-right" size={14} /></a>
+          </div>
+          <h1>{page.title}</h1>
+          <p>{page.description}</p>
+        </header>
+        {api && (
+          <div class="export-search">
+            <label>
+              <Icon name="search" />
+              <input type="search" placeholder={`Find an export in ${page.title}`} aria-label="Find an export on this page" autocomplete="off" />
+              <span>{page.exportCount} exports</span>
+            </label>
+            <div class="export-results" hidden></div>
+          </div>
+        )}
         <Fragment set:html={page.html} />
       </article>
       <nav class="page-navigation" aria-label="Adjacent pages">
-        {
-          page.previous ? (
-            <a href={page.previous.url}>
-              <span>
-                <Icon name="arrow-left" size={12} /> Previous
-              </span>
-              {page.previous.title}
-            </a>
-          ) : (
-            <span />
-          )
-        }
-        {
-          page.next && (
-            <a href={page.next.url}>
-              <span>
-                Next <Icon name="arrow-right" size={12} />
-              </span>
-              {page.next.title}
-            </a>
-          )
-        }
+        {page.previous ? (
+          <a href={page.previous.url}>
+            <span><Icon name="arrow-left" size={12} /> Previous</span>
+            {page.previous.title}
+          </a>
+        ) : <span />}
+        {page.next && (
+          <a href={page.next.url}>
+            <span>Next <Icon name="arrow-right" size={12} /></span>
+            {page.next.title}
+          </a>
+        )}
       </nav>
       <div class="doc-meta">
-        <a href={`${repo}/blob/main/${page.source ?? 'website/content'}`}
-          >View source <Icon name="arrow-up-right" size={12} /></a
-        >
+        <a href={`${repo}/blob/main/${page.source ?? 'website/content'}`}>
+          View source <Icon name="arrow-up-right" size={12} />
+        </a>
       </div>
     </main>
     <aside class="on-this-page">
-      <h2>On this page</h2>
+      <h2>{api && page.headings[0]?.entry ? 'Exports' : 'On this page'}</h2>
       <nav>{page.headings.map((h) => <a href={`#${h.id}`}>{h.title}</a>)}</nav>
+      <a class="sidebar-link" data-astro-reload href="/llms.txt">Markdown index <Icon name="arrow-up-right" size={13} /></a>
     </aside>
   </div>
 </Site>

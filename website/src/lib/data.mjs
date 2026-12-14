@@ -20,10 +20,9 @@ async function load() {
     readFile(path.join(root, '../packages/runtime/package.json'), 'utf8'),
   ]);
   const version = JSON.parse(manifest).version;
-  const groups = [...new Set(pages.map((p) => p.group))];
   const search = [];
   const rendered = pages.map((page, index) => {
-    const { html, headings, subheadings } = renderer.page(page.body);
+    const { html, headings, subheadings } = renderer.page(page.body, page.entries);
     search.push({
       title: page.title,
       description: page.description,
@@ -34,13 +33,16 @@ async function load() {
     for (const h of [...headings, ...subheadings])
       search.push({
         title: h.title,
-        description: `${page.title} · ${page.group}`,
+        description: h.entry
+          ? `${h.entry.importPath} · ${h.entry.kind}`
+          : `${page.title} · ${page.group}`,
         url: page.url + '#' + h.id,
         group: page.group,
-        text: h.title,
+        text: h.entry?.description ?? h.title,
       });
     return {
       ...page,
+      exportCount: page.entries?.length,
       slug: page.url.split('/').at(-2),
       html,
       headings,
@@ -48,5 +50,5 @@ async function load() {
       next: pages[index + 1],
     };
   });
-  return { pages: rendered, groups, search, version, code: renderer.code };
+  return { pages: rendered, search, version, code: renderer.code };
 }

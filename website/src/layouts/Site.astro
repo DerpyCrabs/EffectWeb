@@ -9,7 +9,7 @@ import Icon from '../components/Icon.astro';
 interface Props {
   title: string;
   description: string;
-  section?: 'home' | 'docs' | 'api';
+  section?: 'home' | 'docs' | 'api' | 'agents';
 }
 const { title, description, section = 'docs' } = Astro.props;
 ---
@@ -21,7 +21,8 @@ const { title, description, section = 'docs' } = Astro.props;
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content={description} />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#f8f9f6" />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#fafafc" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#121317" />
     <title>{title} · EffectWeb</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <script is:inline>
@@ -35,19 +36,12 @@ const { title, description, section = 'docs' } = Astro.props;
     <link rel="preload" href={monoUrl} as="font" type="font/woff2" crossorigin />
     <ClientRouter />
   </head>
-  <body>
+  <body class:list={{ home: section === 'home' }}>
     <a class="skip-link" href="#main">Skip to content</a>
     <header class="site-header">
       <div class="header-inner">
         <a class="brand" href="/" aria-label="EffectWeb home">
-          <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
-            <rect width="40" height="40" rx="10" fill="currentColor" />
-            <path
-              d="M11 12h20l-4 5H7zm0 9h16l-4 5H7zm0 9h12l-4 5H7z"
-              transform="translate(2 -4)"
-              fill="var(--bg)"
-            />
-          </svg>
+          <span class="brand-mark" aria-hidden="true"></span>
           EffectWeb
         </a>
         <nav class="top-nav" aria-label="Main navigation">
@@ -57,6 +51,13 @@ const { title, description, section = 'docs' } = Astro.props;
           <a aria-current={section === 'api' ? 'page' : undefined} href="/docs/api-runtime/"
             >API reference</a
           >
+          {section === 'home' && (
+            <>
+              <a href="#agents">For agents</a>
+              <a href="#recipes">Recipes</a>
+            </>
+          )}
+          {section !== 'home' && <a href="/docs/agents/" aria-current={section === 'agents' ? 'page' : undefined}>For agents</a>}
         </nav>
         <div class="header-actions">
           <button class="search-trigger" type="button" aria-label="Search documentation"
@@ -79,14 +80,7 @@ const { title, description, section = 'docs' } = Astro.props;
     <slot />
     <footer class="site-footer">
       <a class="brand" href="/">
-        <svg class="brand-mark" viewBox="0 0 40 40" aria-hidden="true">
-          <rect width="40" height="40" rx="10" fill="currentColor" />
-          <path
-            d="M11 12h20l-4 5H7zm0 9h16l-4 5H7zm0 9h12l-4 5H7z"
-            transform="translate(2 -4)"
-            fill="var(--bg)"
-          />
-        </svg>
+        <span class="brand-mark" aria-hidden="true"></span>
         EffectWeb
       </a>
       <div>

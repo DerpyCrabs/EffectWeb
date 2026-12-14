@@ -1,4 +1,6 @@
-EffectWeb is a UI framework for browser applications written in TypeScript with [Effect](https://effect.website). You write views in JSX. A native compiler turns them into direct DOM updates.
+Build a button that counts clicks. You’ll write a JSX view, connect it to a model and let the compiler turn JSX into DOM updates. Each click publishes a fresh snapshot.
+
+Working with an AI coding agent? After installing the packages, add the [project instructions](/docs/agents/#point-the-agent-at-the-installed-version) so it reads the docs for your installed version.
 
 You need Node.js 22.14 or later, TypeScript 5.4 or later, and Effect 4.
 
@@ -78,7 +80,7 @@ const Counter = view<{ readonly count: number }>((model) => (
 mount(document.getElementById('app')!, Counter, owner.source);
 ```
 
-What each part does:
+Click the button twice. It should read `Count: 2`. Follow one click through the code.
 
 - `modelOwner` holds the state, `{ count: 0 }`.
 - `view` describes the screen for a given state. It runs again whenever the state changes.

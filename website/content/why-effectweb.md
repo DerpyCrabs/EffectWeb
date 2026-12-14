@@ -1,4 +1,4 @@
-As a browser app grows, more features share data and start work of their own. EffectWeb gives those features a common structure. A view describes the screen in JSX, a component or controller owns its state, and an owner runs each Effect.
+Suppose a user types “R” and then “Rome”. The first lookup finishes last. Which result reaches the screen? Who stops the lookup if the user closes the picker? EffectWeb puts those decisions in the controller, where a developer or a coding agent can inspect and test them.
 
 ## Effect without an adapter layer
 
@@ -12,7 +12,7 @@ The compiler and lint rules give authors feedback while they edit. A list render
 
 ## Testing with coding agents
 
-We tested several AI models on the same app-building tasks with EffectWeb, React, and Solid. On average, the apps they built with EffectWeb passed more of our browser tests.
+Give the agent the behavior to preserve, then test it independently. For the city picker, hold the first request open, start another and check the published result. The [coding agent guide](/docs/agents/) includes the task, a check for cancellation and a browser review checklist.
 
 ## What it adds to Effect
 
