@@ -329,7 +329,7 @@ it('renders controller actions as model.actions without storing them in the mode
 it('does not require receive from a controller view', () => {
   const owner = modelOwner({ count: 0 });
   const definition = controllerView(
-    { controller: () => ({ source: owner.source, lifetime: owner }) },
+    { controller: (_props: Props) => ({ source: owner.source, lifetime: owner }) },
     compiled<{ count: number }, never>(() => {}),
   );
   const scope = new Scope<Props, never>({ id: 'a' }, () => {});

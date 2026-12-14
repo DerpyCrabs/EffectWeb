@@ -1,7 +1,7 @@
 import type * as Scope from 'effect/Scope';
 import * as AsyncResult from 'effect/reactivity/AsyncResult';
-import type { DisposableOwner, ModelOwner, Source } from 'effectweb';
-import { reportError, reportSafely } from './errors.js';
+import type { DisposableOwner, Source } from 'effectweb';
+import { reportSafely } from './errors.js';
 import { encodeQueryArguments, type Query } from './query.js';
 import type { QueryCache } from './cache.js';
 import { cacheInternals, type QueryEntry } from './cache-internals.js';
@@ -52,7 +52,7 @@ export function queryResource<Args, A, E, R>(
     try {
       work();
     } catch (error) {
-      reportSafely(reportError, error);
+      reportSafely(internal.report, error);
     }
   };
   const notify = () => {
@@ -163,39 +163,68 @@ type ResultKeys<Model, A, E> = {
   [K in keyof Model]: AsyncResult.AsyncResult<A, E> extends Model[K] ? K : never;
 }[keyof Model];
 
-/** Observe a query and publish each result through `changed`. */
+type PatchableOwner<Model extends object> = DisposableOwner & {
+  readonly patch: (changes: Partial<Model>) => void;
+};
+
+/** Observe a query (or infinite query) and publish each result through `changed`. */
+export function observeQuery<Args, A, Param, E, R>(
+  owner: DisposableOwner,
+  cache: QueryCache<R>,
+  definition: InfiniteQuery<Args, A, Param, E, NoInfer<R> | Scope.Scope>,
+  changed: (result: AsyncResult.AsyncResult<InfiniteData<A, Param>, E>) => void,
+): QueryResource<Args, InfiniteData<A, Param>, E>;
 export function observeQuery<Args, A, E, R>(
   owner: DisposableOwner,
   cache: QueryCache<R>,
   definition: Query<Args, A, E, NoInfer<R> | Scope.Scope>,
   changed: (result: AsyncResult.AsyncResult<A, E>) => void,
 ): QueryResource<Args, A, E>;
-/** Observe a query and patch each result into the owner's model at `key`. */
+/** Observe a query (or infinite query) and patch each result into the owner's model at `key`. */
+export function observeQuery<Model extends object, Args, A, Param, E, R>(
+  owner: PatchableOwner<Model>,
+  cache: QueryCache<R>,
+  definition: InfiniteQuery<Args, A, Param, E, NoInfer<R> | Scope.Scope>,
+  key: ResultKeys<Model, InfiniteData<A, Param>, E>,
+): QueryResource<Args, InfiniteData<A, Param>, E>;
 export function observeQuery<Model extends object, Args, A, E, R>(
-  owner: ModelOwner<Model>,
+  owner: PatchableOwner<Model>,
   cache: QueryCache<R>,
   definition: Query<Args, A, E, NoInfer<R> | Scope.Scope>,
   key: ResultKeys<Model, A, E>,
 ): QueryResource<Args, A, E>;
-/** Observe a query and patch `project(result)` into the owner's model at `key`. */
+/** Observe a query (or infinite query) and patch `project(result)` into the owner's model at `key`. */
+export function observeQuery<Model extends object, K extends keyof Model, Args, A, Param, E, R>(
+  owner: PatchableOwner<Model>,
+  cache: QueryCache<R>,
+  definition: InfiniteQuery<Args, A, Param, E, NoInfer<R> | Scope.Scope>,
+  key: K,
+  project: (result: AsyncResult.AsyncResult<InfiniteData<A, Param>, E>) => Model[K],
+): QueryResource<Args, InfiniteData<A, Param>, E>;
 export function observeQuery<Model extends object, K extends keyof Model, Args, A, E, R>(
-  owner: ModelOwner<Model>,
+  owner: PatchableOwner<Model>,
   cache: QueryCache<R>,
   definition: Query<Args, A, E, NoInfer<R> | Scope.Scope>,
   key: K,
   project: (result: AsyncResult.AsyncResult<A, E>) => Model[K],
 ): QueryResource<Args, A, E>;
 export function observeQuery<Model extends object, Args, A, E, R>(
-  owner: DisposableOwner | ModelOwner<Model>,
+  owner: DisposableOwner | PatchableOwner<Model>,
   cache: QueryCache<R>,
-  definition: Query<Args, A, E, NoInfer<R> | Scope.Scope>,
+  requested:
+    | Query<Args, A, E, NoInfer<R> | Scope.Scope>
+    | { readonly query: Query<Args, A, E, NoInfer<R> | Scope.Scope> },
   target: ((result: AsyncResult.AsyncResult<A, E>) => void) | keyof Model,
   project?: (result: AsyncResult.AsyncResult<A, E>) => unknown,
 ): QueryResource<Args, A, E> {
+  const definition =
+    'query' in requested && 'page' in requested
+      ? requested.query
+      : (requested as Query<Args, A, E, NoInfer<R> | Scope.Scope>);
   const resource = queryResource({ cache }, definition);
   if (typeof target === 'function') resource.subscribe(target);
   else {
-    const { patch } = owner as ModelOwner<Model>;
+    const { patch } = owner as PatchableOwner<Model>;
     resource.subscribe((result) =>
       patch({ [target]: project ? project(result) : result } as Partial<Model>),
     );

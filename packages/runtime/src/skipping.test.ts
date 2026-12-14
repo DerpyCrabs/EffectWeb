@@ -121,7 +121,7 @@ it('a controller receives props only when one of them changes', () => {
   stop.dispose();
 });
 
-it('compares props field by field: new JSX children and class instances render again', () => {
+it('compares props field by field: equivalent JSX children skip while changed children and class instances render again', () => {
   const renders = { wrapper: 0, hoisted: 0, instance: 0 };
   const Wrapper = view<{ children?: ReturnType<typeof jsx> }>((props) => {
     renders.wrapper++;
@@ -142,7 +142,7 @@ it('compares props field by field: new JSX children and class instances render a
   const { host, owner, stop } = mounted({ label: 'a', other: 0 }, (model) =>
     jsx('div', {
       children: [
-        // Markup created during render is a new value on every render.
+        // Equivalent compiled markup skips wrapper re-renders when its dynamic values are unchanged.
         jsx(Wrapper, { children: jsx('b', { children: model.label }) }),
         // A hoisted literal element keeps its identity.
         jsx(Hoisted, { children: fixed }),
@@ -153,8 +153,11 @@ it('compares props field by field: new JSX children and class instances render a
   );
   expect(renders).toEqual({ wrapper: 1, hoisted: 1, instance: 1 });
   owner.patch({ other: 1 });
-  expect(renders).toEqual({ wrapper: 2, hoisted: 1, instance: 2 });
+  expect(renders).toEqual({ wrapper: 1, hoisted: 1, instance: 2 });
   expect(host.querySelector('section b')!.textContent).toBe('a');
+  owner.patch({ label: 'b' });
+  expect(renders).toEqual({ wrapper: 2, hoisted: 1, instance: 3 });
+  expect(host.querySelector('section b')!.textContent).toBe('b');
   stop.dispose();
 });
 

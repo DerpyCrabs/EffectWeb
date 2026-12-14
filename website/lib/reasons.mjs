@@ -164,6 +164,8 @@ Object.assign(reasons, {
     'The handle returned by a mount. dispose removes the view now; close removes it and waits for owned cleanup, including async finalizers.',
   DomMount:
     'An element-owned acquisition contract with stable identity and current input. Construct it through domMount or domBinding instead of implementing internal acquisition behavior in views.',
+  DomMountInput:
+    'One DOM mount, a nested array of DOM mounts, or undefined, accepted by the native `use` attribute and `composeMounts`.',
   PortalProps:
     'The destination and children contract for Portal. The destination controls physical placement while the originating view retains lifecycle ownership.',
   Rows: 'A row sequence carrying explicit identity. list consumes this contract to preserve resources when entity positions change.',

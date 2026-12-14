@@ -2,15 +2,15 @@ Four questions decide which API a piece of code needs: how the screen is describ
 
 ## Describing the screen
 
-| The code…                                                   | Use                                                         | Guide                                                       |
-| ----------------------------------------------------------- | ----------------------------------------------------------- | ----------------------------------------------------------- |
-| Turns inputs into markup and holds no state of its own      | `view((props) => …)`                                        | [Views](/docs/views/)                                       |
-| Reports an action to the view that placed it                | a function prop, or `view<Model, Message>` and `send`       | [Views](/docs/views/#telling-the-parent-something-happened) |
-| Renders rows that can move, be filtered or hold state       | `list(entities(rows), render)`, `collection` for other keys | [Lists](/docs/lists/)                                       |
-| Renders plain values in a fixed order                       | `list(values, render)`                                      | [Lists](/docs/lists/#choosing-a-key)                        |
-| Shows a value that changes on its own                       | `observe(source, render)`                                   | [Views](/docs/views/#rendering-from-inputs)                 |
-| Shows the state of a request                                | `available`, `resourceError`, `.waiting`                    | [Server data](/docs/queries/#show-the-result)               |
-| Must render outside its own element, such as a dialog layer | `<Portal>`                                                  | [DOM](/docs/dom/#render-elsewhere-with-portal)              |
+| The code…                                                   | Use                                                                     | Guide                                                       |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Turns inputs into markup and holds no state of its own      | `view((props) => …)`                                                    | [Views](/docs/views/)                                       |
+| Reports an action to the view that placed it                | a function prop, or `view<Model, Message>` and `send`                   | [Views](/docs/views/#telling-the-parent-something-happened) |
+| Renders rows that can move, be filtered or hold state       | `list(entities(rows), render)`, `collection` for other keys             | [Lists](/docs/lists/)                                       |
+| Renders plain values in a fixed order                       | `list(values, render)`                                                  | [Lists](/docs/lists/#choosing-a-key)                        |
+| Shows a value that changes on its own                       | `observe(source, render)` or `observe(source, select, render, equals?)` | [Views](/docs/views/#rendering-from-inputs)                 |
+| Shows the state of a request                                | `available`, `resourceError`, `.waiting`                                | [Server data](/docs/queries/#show-the-result)               |
+| Must render outside its own element, such as a dialog layer | `<Portal>`                                                              | [DOM](/docs/dom/#render-elsewhere-with-portal)              |
 
 ## Where state lives
 
@@ -39,17 +39,17 @@ Work started by a view must belong to something that outlives the event and can 
 
 ## Where data comes from
 
-| The data…                                                  | Use                                               | Guide                                                     |
-| ---------------------------------------------------------- | ------------------------------------------------- | --------------------------------------------------------- |
-| Comes from a server and is read in several places          | `query` and `querySource` from `@effectweb/query` | [Server data](/docs/queries/)                             |
-| Comes from a server and a controller follows its arguments | `observeQuery(owner, cache, query, field)`        | [Server data](/docs/queries/#use-a-query-in-a-controller) |
-| Must be reloaded after a write                             | `cache.invalidateQuery`, `queryGroup`             | [Server data](/docs/queries/#refresh-after-a-write)       |
-| Arrives in pages                                           | `infiniteQuery`, `fetchNextPage`                  | [Server data](/docs/queries/#load-more-pages)             |
-| Is behind a Promise-based API                              | `Effect.tryPromise`                               | [Async work](/docs/tasks/#call-a-promise-api)             |
-| Is an Effect `Atom` shared with other Effect code          | `atomSource(registry, atom)`                      | [Controllers](/docs/controllers/#observe-an-effect-atom)  |
-| Is an element, available once it is on the page            | `use={domMount(setup)}`                           | [DOM](/docs/dom/)                                         |
-| Flows into a third-party widget and changes over time      | `domBinding(data, setup)`                         | [DOM](/docs/dom/#pass-data-to-a-widget)                   |
-| Is an element a controller reads or scrolls                | a `domMount` that stores the element              | [DOM](/docs/dom/#give-a-controller-an-element)            |
+| The data…                                                  | Use                                                | Guide                                                     |
+| ---------------------------------------------------------- | -------------------------------------------------- | --------------------------------------------------------- |
+| Comes from a server and is read in several places          | `query` and `querySource` from `@effectweb/query`  | [Server data](/docs/queries/)                             |
+| Comes from a server and a controller follows its arguments | `observeQuery(owner, cache, query, field)`         | [Server data](/docs/queries/#use-a-query-in-a-controller) |
+| Must be reloaded after a write                             | `cache.invalidateQuery`, `queryGroup`              | [Server data](/docs/queries/#refresh-after-a-write)       |
+| Arrives in pages                                           | `infiniteQuery`, `fetchNextPage`                   | [Server data](/docs/queries/#load-more-pages)             |
+| Is behind a Promise-based API                              | `Effect.tryPromise`                                | [Async work](/docs/tasks/#call-a-promise-api)             |
+| Is an Effect `Atom` shared with other Effect code          | `atomSource(registry, atom)`                       | [Controllers](/docs/controllers/#observe-an-effect-atom)  |
+| Is an element, available once it is on the page            | `use={domMount(setup)}` or `use={[first, second]}` | [DOM](/docs/dom/)                                         |
+| Flows into a third-party widget and changes over time      | `domBinding(data, setup)`                          | [DOM](/docs/dom/#pass-data-to-a-widget)                   |
+| Is an element a controller reads or scrolls                | a `domMount` that stores the element               | [DOM](/docs/dom/#give-a-controller-an-element)            |
 
 ## The edges of the app
 

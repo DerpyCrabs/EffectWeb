@@ -32,13 +32,13 @@ export const Disclosure = component<{ readonly title: string }, { open: boolean 
 - `patch` takes the fields to change. It does not take an updater function.
 - The parent's props are available as `local.props`.
 
-The type arguments are the props and the fields. You can leave them out if you type the props on `init` instead: `init: (props: Props) => …`.
+The type arguments are the props and the fields. You can leave them out if you type the props on `init` instead: `init: (props: Props) => …`. A component with no props defaults to `Record<string, never>`, so passing unexpected JSX props is a type error.
 
-To reset the state when the component starts showing a different entity, add `identity: (props) => props.id`.
+To reset the state when the component starts showing a different entity, add `identity: (props) => props.id` (or a tuple such as `(props) => [props.kind, props.id]`, compared element by element).
 
 ## Running Effects
 
-When the component needs to save, load or search, pass `owner => view(…)` as the second argument to receive the component's owner once per placement. Start work through that owner in an event handler. It has the same `run` and `task` methods as a [controller's owner](/docs/tasks/#run-work-in-a-key), and its work stops when the component goes away. `task` publishes the status (waiting, done, failed) in a field.
+When the component needs to save, load or search, pass `owner => view(…)` as the second argument to receive the component's owner once per placement. Start work through that owner in an event handler. It has the same `patch`, `edit`, `run` and `task` methods as a [controller's owner](/docs/tasks/#run-work-in-a-key), and its work stops when the component goes away. `task` publishes the status (waiting, done, failed) in a field. Pass `context` in the component definition when those Effects require Effect services.
 
 ```tsx check
 import { Effect } from 'effect';
@@ -149,7 +149,7 @@ Each keystroke starts a search in `searchKey`. Because the policy is `replace`, 
 
 A command is `{ key, policy, effect }`, and the Effect's success is the next message. `Effect.matchCause` turns every outcome into a message; `Effect.match` handles typed failures and leaves defects to be reported. The error channel must be `never`, so a failure you forgot to handle is a type error. An Effect that succeeds with nothing sends no message. When a helper builds a command, give it the return type `Command<Message>`, or `policy` widens to `string`.
 
-`update` must not run Effects, call prop callbacks or write to the model itself (EW1004); return a copied model and return the work as commands. To notify the parent, return `{ key, policy: 'queue', effect: Effect.sync(() => model.props.onChange(value)) }`. To react when props change, add `receive(model, previous)` to the definition: it runs with the new props already in `model.props` and the old ones in `previous`, and returns a transition like `update`.
+`update` and `receive` must not run Effects, call prop callbacks or write to the model itself (EW1004); return a copied model and return the work as commands. To notify the parent, return `{ key, policy: 'queue', effect: Effect.sync(() => model.props.onChange(value)) }`. To react when props change, add `receive(model, previous)` to the definition: it runs with the new props already in `model.props` and the old ones in `previous`, and returns a transition like `update`.
 
 The same `update` also works outside a component: `program({ initial, update })` runs it for a whole app, and returns a source to `makeMount` and a `send` for messages that come from outside, such as server events. A child view that reports to the component takes `send` as a prop; see [Telling the parent something happened](/docs/views/#telling-the-parent-something-happened).
 

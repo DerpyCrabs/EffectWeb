@@ -35,19 +35,25 @@ Keys must be unique. A duplicate key, or a row passed to `entities` without an `
 
 Never build a key from the index, as in `` (row, index) => `${row.type}-${index}` ``. When a middle row is deleted, the next row takes over its index and its state (EW3006). The one acceptable use is a fallback for rows that do not have an identity yet: `` (row, index) => row.id || `new:${index}` ``.
 
-`sequence` keys by position on purpose. Do not use it for rows with inputs, or for rows filtered with `.filter(…)`, since both need a real key (EW3005).
+`sequence` keys by position on purpose. Do not use it for rows with editable inputs (unless statically `disabled` or `readonly`), or for rows filtered or reordered with `.filter(…)`, `.slice(n)`, `.toSorted(…)`, `.toReversed(…)` or `.toSpliced(…)` that contain components, since both need a real key (EW3005).
 
 If several places need the same identity and also share structure between updates, declare it once with `collection((row) => row.code)` and use `list(byCode.from(rows), render)`.
 
 ## When rows run again
 
-A row runs again when its item is a different object, when an outer value the row callback reads changes, or when its index changes and the callback reads that index. The compiler records those outer values for inline callbacks. In this example rows run again when `selected` changes, and not on unrelated updates:
+A row runs again when its item is a different object, when an outer value the row callback reads changes, or when its index changes and the callback reads that index. The compiler records those outer values for inline callbacks, including destructured row parameters (`({ id, title }) => …`) and inline key functions (`({ id }) => id`). In this example rows run again only when their own selection, saving flag or membership changes, not on unrelated updates:
 
 ```tsx
-list(entities(model.rows), (row) => <Row row={row} selected={row.id === model.selected} />);
+list(entities(model.rows), ({ id, title }) => (
+  <Row
+    title={title}
+    selected={id === model.selected || model.checked.has(id)}
+    saving={Boolean(model.saving[id])}
+  />
+));
 ```
 
-Read only what the row needs. A callback that passes the whole `model` to each row depends on all of it.
+Per-row equality (`row.id === selected`), record lookups (`model.saving[row.id]`, such as `owner.task(['saving', id], …)`), and set membership (`model.checked.has(row.id)`) only re-run the affected rows. Read only what the row needs. A callback that passes the whole `model` to each row depends on all of it.
 
 ## State that outlives a row
 

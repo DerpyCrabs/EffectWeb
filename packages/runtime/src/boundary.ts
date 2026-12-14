@@ -1,3 +1,4 @@
+import { equalIdentity } from './command-key.js';
 import { child, compiled, viewRegion, type View } from './dom.js';
 import { reportError, reportSafely, type ReportError } from './errors.js';
 import { protectSnapshot } from './snapshot.js';
@@ -56,7 +57,7 @@ export function errorBoundary<Model, Message>(
     }
     const update = () => {
       const next = options.reset?.(scope.value as Model);
-      if (!Object.is(reset, next)) {
+      if (!equalIdentity(reset, next)) {
         reset = next;
         if (failed) {
           generation++;

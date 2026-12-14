@@ -21,10 +21,17 @@ use std::collections::{HashMap, HashSet};
 /// A captured binding and the static member path read from it.
 type Path = (String, Vec<String>);
 
-#[derive(PartialEq)]
-enum Compared {
+#[derive(PartialEq, Clone)]
+enum RowAccess {
     Item,
     Field(String),
+}
+
+#[derive(PartialEq, Clone)]
+enum Compared {
+    Eq(RowAccess),
+    Record(RowAccess),
+    Set(RowAccess),
 }
 
 struct Captures<'s> {
@@ -32,9 +39,11 @@ struct Captures<'s> {
     callback: Span,
     call_start: u32,
     row: Option<SymbolId>,
+    /// Destructured top-level row fields (`({ id, name }) => ...`): symbol -> field name.
+    row_fields: HashMap<SymbolId, String>,
     observation_binding: Option<&'s dyn Fn(SymbolId) -> bool>,
     in_handler: bool,
-    // Every use must compare the same item or field with === or !==.
+    // Every use must compare/lookup the same item or field consistently.
     paths: Vec<(Path, Option<Compared>)>,
     unknown: bool,
 }
@@ -100,47 +109,56 @@ impl Captures<'_> {
             self.paths.push((path, field));
         }
     }
-    // Only the callback parameter itself can identify the row. A nested parameter
-    // with the same spelling, a helper call or a computed property is opaque.
-    fn comparison(&mut self, row: SymbolId, item: &Expression<'_>, outer: &Expression<'_>) -> bool {
-        let (base, compared) = match item.without_parentheses() {
-            Expression::Identifier(id) => (id, Compared::Item),
+    // Only the callback parameter itself (or a top-level destructured field of it) can identify the row.
+    fn row_access(&self, item: &Expression<'_>) -> Option<RowAccess> {
+        match item.without_parentheses() {
+            Expression::Identifier(id) => {
+                let sym = id
+                    .reference_id
+                    .get()
+                    .and_then(|r| self.scoping.get_reference(r).symbol_id())?;
+                if self.row == Some(sym) {
+                    return Some(RowAccess::Item);
+                }
+                self.row_fields.get(&sym).cloned().map(RowAccess::Field)
+            }
             Expression::StaticMemberExpression(field) => {
+                let row = self.row?;
                 let Expression::Identifier(id) = &field.object else {
-                    return false;
+                    return None;
                 };
-                (id, Compared::Field(field.property.name.to_string()))
+                let sym = id
+                    .reference_id
+                    .get()
+                    .and_then(|r| self.scoping.get_reference(r).symbol_id())?;
+                (sym == row).then(|| RowAccess::Field(field.property.name.to_string()))
             }
-            _ => return false,
-        };
-        if base
-            .reference_id
-            .get()
-            .and_then(|id| self.scoping.get_reference(id).symbol_id())
-            != Some(row)
-        {
-            return false;
+            _ => None,
         }
-        let (id, members) = match outer.without_parentheses() {
-            Expression::Identifier(id) => (id.as_ref(), vec![]),
-            Expression::StaticMemberExpression(member) => {
-                let Some(path) = Self::chain(member) else {
-                    return false;
-                };
-                path
-            }
+    }
+    fn outer_path<'b, 'a>(
+        outer: &'b Expression<'a>,
+    ) -> Option<(&'b IdentifierReference<'a>, Vec<String>)> {
+        match outer.without_parentheses() {
+            Expression::Identifier(id) => Some((id.as_ref(), vec![])),
+            Expression::StaticMemberExpression(member) => Self::chain(member),
             Expression::ChainExpression(chain) => {
                 let ChainElement::StaticMemberExpression(member) = &chain.expression else {
-                    return false;
+                    return None;
                 };
-                let Some(path) = Self::chain(member) else {
-                    return false;
-                };
-                path
+                Self::chain(member)
             }
-            _ => return false,
+            _ => None,
+        }
+    }
+    fn comparison(&mut self, item: &Expression<'_>, outer: &Expression<'_>) -> bool {
+        let Some(access) = self.row_access(item) else {
+            return false;
         };
-        self.record(id, members, Some(compared));
+        let Some((id, members)) = Self::outer_path(outer) else {
+            return false;
+        };
+        self.record(id, members, Some(Compared::Eq(access)));
         true
     }
     /// `a.b.c` or `a?.b.c` as its base binding and member names, when every step is a static member.
@@ -254,17 +272,28 @@ impl<'a> Visit<'a> for Captures<'_> {
         }
     }
     fn visit_binary_expression(&mut self, expr: &BinaryExpression<'a>) {
-        if let Some(row) = self.row
+        if (self.row.is_some() || !self.row_fields.is_empty())
             && matches!(
                 expr.operator,
                 BinaryOperator::StrictEquality | BinaryOperator::StrictInequality
             )
-            && (self.comparison(row, &expr.left, &expr.right)
-                || self.comparison(row, &expr.right, &expr.left))
+            && (self.comparison(&expr.left, &expr.right)
+                || self.comparison(&expr.right, &expr.left))
         {
             return;
         }
         walk::walk_binary_expression(self, expr);
+    }
+    fn visit_computed_member_expression(&mut self, member: &ComputedMemberExpression<'a>) {
+        // Per-row record lookup: `model.saving[row.id]` / `saving[id]` -> `['record', slot, field]`.
+        if (self.row.is_some() || !self.row_fields.is_empty())
+            && let Some(access) = self.row_access(&member.expression)
+            && let Some((id, members)) = Self::outer_path(&member.object)
+        {
+            self.record(id, members, Some(Compared::Record(access)));
+            return;
+        }
+        walk::walk_computed_member_expression(self, member);
     }
     fn visit_ts_type(&mut self, _: &TSType<'a>) {}
     fn visit_this_expression(&mut self, _: &ThisExpression) {
@@ -280,11 +309,23 @@ impl<'a> Visit<'a> for Captures<'_> {
         }
     }
     fn visit_chain_expression(&mut self, chain: &ChainExpression<'a>) {
-        if let ChainElement::StaticMemberExpression(member) = &chain.expression
-            && let Some((id, members)) = Self::chain(member)
-        {
-            self.record(id, members, None);
-            return;
+        match &chain.expression {
+            ChainElement::StaticMemberExpression(member) => {
+                if let Some((id, members)) = Self::chain(member) {
+                    self.record(id, members, None);
+                    return;
+                }
+            }
+            ChainElement::ComputedMemberExpression(member) => {
+                if (self.row.is_some() || !self.row_fields.is_empty())
+                    && let Some(access) = self.row_access(&member.expression)
+                    && let Some((id, members)) = Self::outer_path(&member.object)
+                {
+                    self.record(id, members, Some(Compared::Record(access)));
+                    return;
+                }
+            }
+            _ => {}
         }
         walk::walk_chain_expression(self, chain);
     }
@@ -292,6 +333,18 @@ impl<'a> Visit<'a> for Captures<'_> {
         // A zero-argument getter may read independent state through its closure.
         if self.observation_binding.is_some() && !self.in_handler && call.arguments.is_empty() {
             self.unknown = true;
+            return;
+        }
+        // Per-row Set membership: `model.selected.has(row.id)` -> `['set', slot, field]`.
+        if (self.row.is_some() || !self.row_fields.is_empty())
+            && call.arguments.len() == 1
+            && let Some(arg) = call.arguments[0].as_expression()
+            && let Some(access) = self.row_access(arg)
+            && let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression()
+            && member.property.name == "has"
+            && let Some((id, members)) = Self::outer_path(&member.object)
+        {
+            self.record(id, members, Some(Compared::Set(access)));
             return;
         }
         if self.callee(&call.callee) {
@@ -400,6 +453,7 @@ impl<'a> Visit<'a> for NamedGetters<'_> {
             callback: callback.span,
             call_start: declaration.span.start,
             row: None,
+            row_fields: HashMap::new(),
             observation_binding: None,
             in_handler: false,
             paths: vec![],
@@ -482,8 +536,37 @@ fn pure_key_expr(expr: &Expression<'_>, scoping: &Scoping, params: &[SymbolId]) 
     }
 }
 
+/// Collect parameter symbols from a simple identifier or flat object destructuring pattern.
+fn collect_key_param_syms(pattern: &BindingPattern<'_>, syms: &mut Vec<SymbolId>) -> bool {
+    match pattern {
+        BindingPattern::BindingIdentifier(b) => {
+            if let Some(sym) = b.symbol_id.get() {
+                syms.push(sym);
+                true
+            } else {
+                false
+            }
+        }
+        BindingPattern::ObjectPattern(obj) => {
+            if obj.rest.is_some() {
+                return false;
+            }
+            for prop in &obj.properties {
+                if prop.key.is_computed() {
+                    return false;
+                }
+                if !collect_key_param_syms(&prop.value, syms) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// A direct inline key already supplies the value compared by the render callback.
-/// Do not assume a helper, default parameter or a different key has the same semantics.
+/// Supports both `(row) => row.id` and `({ id }) => id`.
 fn inline_key(call: &CallExpression<'_>, field: &str) -> bool {
     if call.arguments.len() != 3 {
         return false;
@@ -494,15 +577,27 @@ fn inline_key(call: &CallExpression<'_>, field: &str) -> bool {
     let Some(param) = key.params.items.first() else {
         return false;
     };
-    let BindingPattern::BindingIdentifier(binding) = &param.pattern else {
+    if key.r#async || param.initializer.is_some() || key.params.items.len() != 1 {
         return false;
-    };
-    !key.r#async
-        && param.initializer.is_none()
-        && key.params.items.len() == 1
-        && matches!(key.body.as_expression(), Some(Expression::StaticMemberExpression(member))
-            if member.property.name == field
-                && matches!(&member.object, Expression::Identifier(id) if id.name == binding.name))
+    }
+    match &param.pattern {
+        BindingPattern::BindingIdentifier(binding) => {
+            matches!(key.body.as_expression(), Some(Expression::StaticMemberExpression(member))
+                if member.property.name == field
+                    && matches!(&member.object, Expression::Identifier(id) if id.name == binding.name))
+        }
+        BindingPattern::ObjectPattern(obj) if obj.rest.is_none() => {
+            let Some(Expression::Identifier(ret)) = key.body.as_expression() else {
+                return false;
+            };
+            obj.properties.iter().any(|prop| {
+                !prop.key.is_computed()
+                    && prop.key.static_name().is_some_and(|n| n == field)
+                    && matches!(&prop.value, BindingPattern::BindingIdentifier(b) if b.name == ret.name)
+            })
+        }
+        _ => false,
+    }
 }
 
 impl<'a> Visit<'a> for Lists<'_, '_> {
@@ -518,7 +613,8 @@ impl<'a> Visit<'a> for Lists<'_, '_> {
         else {
             return;
         };
-        let observing = self.observations.contains(&symbol) && call.arguments.len() == 2;
+        let observing =
+            self.observations.contains(&symbol) && matches!(call.arguments.len(), 2..=4);
         let listed = self.lists.contains(&symbol) && matches!(call.arguments.len(), 2 | 3);
         if !observing && !listed {
             return;
@@ -530,8 +626,8 @@ impl<'a> Visit<'a> for Lists<'_, '_> {
         {
             return;
         }
-        // Hoist pure inline key arrows of 3-arg `list(rows, key, render)` so unchanged row arrays
-        // retain key function identity and take the renderer's O(1) same-list fast path.
+        // Hoist pure inline key arrows of 3-arg `list(rows, key, render)` — including destructured
+        // params `({ id }) => id` — so unchanged row arrays take the O(1) same-list fast path.
         if listed
             && call.arguments.len() == 3
             && let Argument::ArrowFunctionExpression(key_fn) = &call.arguments[1]
@@ -543,14 +639,12 @@ impl<'a> Visit<'a> for Lists<'_, '_> {
             && let Some(body) = key_fn.body.as_expression()
         {
             let mut param_syms = Vec::with_capacity(key_fn.params.items.len());
-            let mut param_names = Vec::with_capacity(key_fn.params.items.len());
+            let mut param_srcs = Vec::with_capacity(key_fn.params.items.len());
             let mut ok = true;
             for p in &key_fn.params.items {
-                if let BindingPattern::BindingIdentifier(b) = &p.pattern
-                    && let Some(sym) = b.symbol_id.get()
-                {
-                    param_syms.push(sym);
-                    param_names.push(b.name.as_str());
+                if collect_key_param_syms(&p.pattern, &mut param_syms) {
+                    let span = p.pattern.span();
+                    param_srcs.push(&self.source[span.start as usize..span.end as usize]);
                 } else {
                     ok = false;
                     break;
@@ -561,10 +655,57 @@ impl<'a> Visit<'a> for Lists<'_, '_> {
                 let body_src = &self.source[body.span().start as usize..body.span().end as usize];
                 self.key_hoists.push(format!(
                     "const {hoisted_name}=({})=>({body_src});",
-                    param_names.join(",")
+                    param_srcs.join(",")
                 ));
                 self.insertions.push((key_fn.span, hoisted_name));
             }
+        }
+        // For 3/4-arg `observe(source, select, render, equals?)`, capture from all inline callbacks.
+        if observing && call.arguments.len() >= 3 {
+            let Some(Argument::ArrowFunctionExpression(select_cb)) = call.arguments.get(1) else {
+                return;
+            };
+            let Some(Argument::ArrowFunctionExpression(render_cb)) = call.arguments.get(2) else {
+                return;
+            };
+            let equals_cb = match call.arguments.get(3) {
+                None => None,
+                Some(Argument::ArrowFunctionExpression(eq)) => Some(eq),
+                _ => return,
+            };
+            let available = |id| {
+                self.scoping.symbol_flags(id).is_function()
+                    || self.semantic.symbol_declaration(id).span().end <= call.span.start
+            };
+            let mut captures = Captures {
+                scoping: self.scoping,
+                callback: select_cb.span,
+                call_start: call.span.start,
+                in_handler: false,
+                observation_binding: Some(&available),
+                row: None,
+                row_fields: HashMap::new(),
+                paths: vec![],
+                unknown: false,
+            };
+            captures.visit_arrow_function_expression(select_cb);
+            captures.callback = render_cb.span;
+            captures.visit_arrow_function_expression(render_cb);
+            if let Some(eq) = equals_cb {
+                captures.callback = eq.span;
+                captures.visit_arrow_function_expression(eq);
+            }
+            if captures.unknown {
+                return;
+            }
+            let site = format!("{}c{}", self.prefix, self.sites.len());
+            self.sites.push(format!("const {site}=Symbol();"));
+            let (mut values, _) = captures.values();
+            values.insert(0, site);
+            let end = call.arguments.last().unwrap().span().end;
+            self.insertions
+                .push((Span::new(end, end), format!(",[{}]", values.join(","))));
+            return;
         }
         let Some(Argument::ArrowFunctionExpression(callback)) = call.arguments.last() else {
             return;
@@ -574,23 +715,43 @@ impl<'a> Visit<'a> for Lists<'_, '_> {
             self.scoping.symbol_flags(id).is_function()
                 || self.semantic.symbol_declaration(id).span().end <= call.span.start
         };
+        let mut row = None;
+        let mut row_fields = HashMap::new();
+        if !observing
+            && let Some(param) = callback.params.items.first()
+            && param.initializer.is_none()
+        {
+            match &param.pattern {
+                BindingPattern::BindingIdentifier(id) => {
+                    row = id
+                        .symbol_id
+                        .get()
+                        .filter(|symbol| !self.scoping.symbol_is_mutated(*symbol));
+                }
+                BindingPattern::ObjectPattern(obj) => {
+                    for prop in &obj.properties {
+                        if !prop.key.is_computed()
+                            && let Some(field) = prop.key.static_name()
+                            && let Some(field_str) = field.as_str()
+                            && let BindingPattern::BindingIdentifier(id) = &prop.value
+                            && let Some(sym) = id.symbol_id.get()
+                            && !self.scoping.symbol_is_mutated(sym)
+                        {
+                            row_fields.insert(sym, field_str.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut captures = Captures {
             scoping: self.scoping,
             callback: callback.span,
             call_start: call.span.start,
             in_handler: false,
             observation_binding: if observing { Some(&available) } else { None },
-            row: callback.params.items.first().and_then(|param| {
-                if observing {
-                    return None;
-                }
-                let BindingPattern::BindingIdentifier(id) = &param.pattern else {
-                    return None;
-                };
-                id.symbol_id.get().filter(|symbol| {
-                    param.initializer.is_none() && !self.scoping.symbol_is_mutated(*symbol)
-                })
-            }),
+            row,
+            row_fields,
             paths: vec![],
             unknown: false,
         };
@@ -601,22 +762,30 @@ impl<'a> Visit<'a> for Lists<'_, '_> {
         let site = format!("{}c{}", self.prefix, self.sites.len());
         self.sites.push(format!("const {site}=Symbol();"));
         let (mut values, selection) = captures.values();
+        let format_field = |access: &RowAccess| match access {
+            RowAccess::Item => "false".to_owned(),
+            RowAccess::Field(field) if inline_key(call, field) => "null".to_owned(),
+            RowAccess::Field(field) => format!("\"{field}\""),
+        };
         let hint = match selection.first() {
-            Some((slot, Compared::Item)) => {
+            Some((slot, Compared::Eq(RowAccess::Item))) => {
                 // A scalar list can compare several independent cursors with the item.
                 let mut hint = format!(",[{slot},false");
                 for (other, compared) in &selection[1..] {
-                    if matches!(compared, Compared::Item) {
+                    if matches!(compared, Compared::Eq(RowAccess::Item)) {
                         hint.push_str(&format!(",{other}"));
                     }
                 }
                 hint.push(']');
                 hint
             }
-            Some((slot, Compared::Field(field))) if inline_key(call, field) => {
-                format!(",[{slot},null]")
+            Some((slot, Compared::Eq(access))) => format!(",[{slot},{}]", format_field(access)),
+            Some((slot, Compared::Record(access))) => {
+                format!(",[\"record\",{slot},{}]", format_field(access))
             }
-            Some((slot, Compared::Field(field))) => format!(",[{slot},\"{field}\"]"),
+            Some((slot, Compared::Set(access))) => {
+                format!(",[\"set\",{slot},{}]", format_field(access))
+            }
             None => String::new(),
         };
         values.insert(0, site);
@@ -698,6 +867,7 @@ impl<'a> Visit<'a> for Lists<'_, '_> {
                 callback: span,
                 call_start: span.start,
                 row: None,
+                row_fields: HashMap::new(),
                 observation_binding: None,
                 in_handler: false,
                 paths: vec![],

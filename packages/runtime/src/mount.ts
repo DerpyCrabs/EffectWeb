@@ -1,3 +1,4 @@
+import { equalIdentity } from './command-key.js';
 import { profiling, profileCall, profileResource } from './profile.js';
 import { measurementLifetime, type DomLifetime } from './dom-measurement.js';
 export type { DomLifetime, DomMeasurement } from './dom-measurement.js';
@@ -54,15 +55,34 @@ export function domBinding<T extends Element, A>(
   } as DomMount<T>;
 }
 
+export type DomMountInput<T extends Element = Element> =
+  | DomMount<T>
+  | readonly DomMountInput<T>[]
+  | undefined;
 const composedIdentity = Symbol('composed mounts');
+function flattenMounts<T extends Element>(
+  bindings: readonly DomMountInput<T>[],
+): (DomMount<T> | undefined)[] {
+  const result: (DomMount<T> | undefined)[] = [];
+  const visit = (item: DomMountInput<T>) => {
+    if (Array.isArray(item)) {
+      const nested = item as readonly DomMountInput<T>[];
+      for (let i = 0; i < nested.length; i++) visit(nested[i]);
+    } else {
+      result.push(item as DomMount<T> | undefined);
+    }
+  };
+  for (let i = 0; i < bindings.length; i++) visit(bindings[i]);
+  return result;
+}
 
 /** Attach independently replaceable element lifetimes to one native `use` slot. */
 export function composeMounts<T extends Element>(
-  bindings: readonly (DomMount<T> | undefined)[],
+  bindings: readonly DomMountInput<T>[],
 ): DomMount<T> {
   return {
     identity: composedIdentity,
-    data: bindings,
+    data: flattenMounts(bindings),
     acquire: () => {},
     [prepareMountKey]: prepareComposedMount,
     [attachMountKey]: attachMount,
@@ -333,8 +353,10 @@ export function prepareMount<T extends Element>(
         return getClosed();
       }),
     update(next: DomMount<T>) {
-      if (disposed || next.identity !== mount.identity) return false;
+      if (disposed || !equalIdentity(next.identity, mount.identity)) return false;
+      const previous = data;
       data = next.data;
+      if (sameBindingData(previous, next.data)) return true;
       measurements?.update();
       if (started && work === undefined) changedDuringSetup = true;
       else if (!fiber && typeof work === 'object' && work && 'update' in work) {
@@ -377,6 +399,33 @@ function scheduleAcquisition(element: Element, acquire: () => void) {
     for (let i = 0; i < batch.length; i++) batch[i]!.acquire();
   });
 }
+function sameBindingData(previous: unknown, next: unknown): boolean {
+  if (Object.is(previous, next)) return true;
+  if (
+    previous === null ||
+    next === null ||
+    typeof previous !== 'object' ||
+    typeof next !== 'object'
+  )
+    return false;
+  const proto: unknown = Object.getPrototypeOf(next);
+  if ((proto !== Object.prototype && proto !== null) || Object.getPrototypeOf(previous) !== proto)
+    return false;
+  const before = previous as Record<string, unknown>;
+  const after = next as Record<string, unknown>;
+  let count = 0;
+  for (const key in after) {
+    if (!Object.hasOwn(before, key) || !Object.is(before[key], after[key])) return false;
+    count++;
+  }
+  for (const _ in before) count--;
+  return count === 0;
+}
+function normalizeMount<T extends Element>(value: DomMountInput<T>): DomMount<T> | undefined {
+  return Array.isArray(value)
+    ? composeMounts(value as readonly DomMountInput<T>[])
+    : (value as DomMount<T> | undefined);
+}
 function attachMount<T extends Element>(
   scope: {
     readonly disposed: boolean;
@@ -385,7 +434,7 @@ function attachMount<T extends Element>(
     readonly cleanups: Array<() => void>;
   },
   element: T,
-  initial: DomMount<T>,
+  initial: Exclude<DomMountInput<T>, undefined>,
 ) {
   let generation = 0;
   let active: MountLifetime<T> | undefined;
@@ -394,7 +443,8 @@ function attachMount<T extends Element>(
     active?.dispose(scope.settlement.exit);
     active = undefined;
   });
-  const update = (mount: DomMount<T> | undefined) => {
+  const update = (raw: DomMountInput<T>) => {
+    const mount = normalizeMount(raw);
     if (mount && active?.update(mount)) return;
     const token = ++generation;
     active?.dispose();

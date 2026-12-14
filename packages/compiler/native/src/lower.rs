@@ -379,12 +379,10 @@ impl<'a> Visit<'a> for Lower<'_> {
                     if matches!(attr_name, "value" | "checked" | "selected") {
                         has_control_attr = true;
                     }
-                    if matches!(
+                    let is_constraint_attr = matches!(
                         attr_name,
                         "type" | "min" | "max" | "step" | "multiple" | "maxlength" | "maxLength"
-                    ) {
-                        has_constraint_attr = true;
-                    }
+                    );
                     if attr_name == "__proto__" {
                         has_proto = true;
                     }
@@ -464,6 +462,9 @@ impl<'a> Visit<'a> for Lower<'_> {
                     if prop_static && !is_bound {
                         static_props.push((canonical, entry));
                     } else {
+                        if is_constraint_attr {
+                            has_constraint_attr = true;
+                        }
                         dynamic_props.push(entry);
                         dynamic_entries.push((attr_name.to_owned(), value));
                     }
@@ -557,7 +558,6 @@ impl<'a> Visit<'a> for Lower<'_> {
                     && !dynamic_entries.is_empty();
                 let can_split = !has_spread
                     && !has_duplicate_name
-                    && !has_class_list
                     && !LOADING.contains(&name)
                     && !static_props.is_empty()
                     && !dynamic_props.is_empty();

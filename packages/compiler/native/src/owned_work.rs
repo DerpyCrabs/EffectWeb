@@ -65,6 +65,8 @@ fn named(expression: &Expression<'_>, name: &str) -> bool {
 /// The statements `update` runs itself; nested functions are commands or callbacks.
 struct Transition<'s> {
     model: Option<&'s str>,
+    destructured_props: Option<&'s str>,
+    destructured_fields: Vec<&'s str>,
     found: Vec<Span>,
     mutations: Vec<Span>,
 }
@@ -80,14 +82,16 @@ pub(super) const MUTATORS: [&str; 9] = [
     "copyWithin",
 ];
 impl Transition<'_> {
-    /// `model.a.b` or `model.a[i]`: a value reached from the model parameter.
+    /// `model.a.b` or `model.a[i]` (or a destructured model field): a value reached from the model parameter.
     fn reads_model(&self, mut expression: &Expression<'_>) -> bool {
         loop {
             expression = match expression.without_parentheses() {
                 Expression::StaticMemberExpression(member) => &member.object,
                 Expression::ComputedMemberExpression(member) => &member.object,
                 Expression::Identifier(id) => {
-                    return self.model.is_some_and(|model| id.name == model);
+                    let name = id.name.as_str();
+                    return self.model.is_some_and(|model| name == model)
+                        || self.destructured_fields.contains(&name);
                 }
                 _ => return false,
             };
@@ -105,7 +109,9 @@ impl<'a> Visit<'a> for Transition<'_> {
         let prop_callback = self.model.is_some_and(|model| {
             member(&callee.object)
                 .is_some_and(|props| props.property.name == "props" && named(&props.object, model))
-        });
+        }) || self
+            .destructured_props
+            .is_some_and(|props_name| named(&callee.object, props_name));
         let runs = named(&callee.object, "Effect") && callee.property.name.starts_with("run");
         if prop_callback || runs {
             self.found.push(call.span);
@@ -124,6 +130,14 @@ impl<'a> Visit<'a> for Transition<'_> {
         };
         if self.reads_model(object) {
             self.mutations.push(assignment.span);
+        }
+    }
+    fn visit_update_expression(&mut self, update: &UpdateExpression<'a>) {
+        walk::walk_update_expression(self, update);
+        if let Some(member) = update.argument.as_member_expression()
+            && self.reads_model(member.object())
+        {
+            self.mutations.push(update.span);
         }
     }
 }
@@ -152,10 +166,9 @@ impl<'a> Visit<'a> for OwnedWork {
                 call.arguments.first().and_then(Argument::as_expression)
         {
             for property in &definition.properties {
-                if !property
-                    .key()
-                    .is_some_and(|key| key.is_specific_static_name("update"))
-                {
+                if !property.key().is_some_and(|key| {
+                    key.is_specific_static_name("update") || key.is_specific_static_name("receive")
+                }) {
                     continue;
                 }
                 let update = match property {
@@ -169,14 +182,32 @@ impl<'a> Visit<'a> for OwnedWork {
                     ObjectPropertyKind::MethodProperty(method) => Callable::Function(&method.value),
                     ObjectPropertyKind::SpreadProperty(_) => continue,
                 };
-                let model = update.params().items.first().and_then(|parameter| {
-                    parameter
-                        .pattern
-                        .get_binding_identifier()
-                        .map(|id| id.name.as_str())
-                });
+                let mut model = None;
+                let mut destructured_props = None;
+                let mut destructured_fields = vec![];
+                if let Some(parameter) = update.params().items.first() {
+                    match &parameter.pattern {
+                        BindingPattern::BindingIdentifier(id) => model = Some(id.name.as_str()),
+                        BindingPattern::ObjectPattern(obj) => {
+                            for prop in &obj.properties {
+                                if let Some(id) = prop.value.get_binding_identifier() {
+                                    let name = id.name.as_str();
+                                    destructured_fields.push(name);
+                                    if !prop.key.is_computed()
+                                        && prop.key.is_specific_static_name("props")
+                                    {
+                                        destructured_props = Some(name);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 let mut transition = Transition {
                     model,
+                    destructured_props,
+                    destructured_fields,
                     found: vec![],
                     mutations: vec![],
                 };

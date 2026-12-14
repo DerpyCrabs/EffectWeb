@@ -20,13 +20,13 @@ export const userQuery = query({
 });
 ```
 
-The cache key is the query's name plus **all** of its arguments. There is no separate key to keep in sync, so you cannot forget a filter or a page size; the types reject a `key` field. Arguments must be plain data: objects, arrays, strings, numbers, booleans. Services such as an API client come from the Effect environment, not from arguments. For a query whose `load` takes no arguments, use `querySource(cache, settingsQuery)` or `settings.select()`. Calling `settings.clear()` disconnects the selection. Explicit `true` and `select(undefined)` remain supported.
+The cache key is the query's name plus **all** of its arguments. There is no separate key to keep in sync, so you cannot forget a filter or a page size; the types reject a `key` field. Arguments must be plain data: objects, arrays, strings, numbers, booleans. Services such as an API client come from the Effect environment, not from arguments. For a query whose `load` takes no arguments, omit the argument everywhere: `querySource(cache, settingsQuery)`, `settings.select()`, `cache.getQueryData(settingsQuery)`, `cache.prefetch(settingsQuery, options?)`, `cache.setQueryData(settingsQuery, value)` and `cache.updateQueryData(settingsQuery, updater)`. Calling `settings.clear()` disconnects the selection. Explicit `true` and `select(undefined)` remain supported.
 
 ## Create the cache
 
 Create one cache for the app, or one per signed-in session.
 
-- Outside Effect: `queryCache(Context.make(Api, api))` with the services the loaders need, then `cache.close()` when done.
+- Outside Effect: `queryCache(Context.make(Api, api), { onDefect })` with the services the loaders need and an optional `onDefect` reporter for unexpected defects or observer throws, then `cache.close()` when done.
 - Inside an Effect scope: `yield* Effect.acquireRelease(Effect.map(Effect.context<Api>(), (context) => queryCache(context)), (cache) => cache.close())`. It closes with the scope.
 
 When the user signs out, close the session's cache so the next user cannot see the previous user's data.
@@ -63,7 +63,7 @@ export const UserName = view<{ readonly id: string }>((props) =>
 
 ## Use a query in a controller
 
-`observeQuery(owner, cache, query, field)` writes the result into one field of a controller's model. Call `select(args)` to choose the arguments.
+`observeQuery(owner, cache, query, field)` writes the result into one field of a controller or component owner's model (`modelOwner` or `ComponentOwner`), and works with both `query` and `infiniteQuery`. Call `select(args)` to choose the arguments.
 
 ```ts check
 import { Effect } from 'effect';
@@ -120,7 +120,7 @@ export const messagesQuery = infiniteQuery({
 });
 ```
 
-Read it with `querySource` like any query. The result has `pages` and `next`; `next === undefined` means there are no more pages. Call `fetchNextPage(cache, messagesQuery, args)` from an event handler to load the next one; after a failed page it loads that page again.
+Read it with `querySource` like any query, or observe it in a controller with `observeQuery` or `infiniteResource(owner, cache, messagesQuery)` (passing a `DisposableOwner` releases the resource automatically with the owner). The result has `pages` and `next`; `next === undefined` means there are no more pages. Call `fetchNextPage(cache, messagesQuery, args)` from an event handler to load the next one; after a failed page it loads that page again.
 
 For bidirectional feeds, supply a `previous(value, param)` cursor resolver and call `fetchPreviousPage(cache, definition, args)` or `resource.fetchPreviousPage()`. An undefined cursor marks the boundary. Concurrent forward and backward loads merge at their respective ends. Seeds created before adding the resolver derive their previous cursor from the first retained page when passed to `resource.seed`.
 

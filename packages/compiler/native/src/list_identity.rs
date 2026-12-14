@@ -4,8 +4,11 @@
 use oxc::{
     ast::ast::*,
     ast_visit::{Visit, walk},
+    semantic::Scoping,
     span::{GetSpan, Span},
+    syntax::symbol::SymbolId,
 };
+use std::collections::HashSet;
 
 const FORM_CONTROLS: [&str; 3] = ["input", "textarea", "select"];
 
@@ -36,19 +39,20 @@ fn imported(program: &Program<'_>, import_source: &str, names: &[&str]) -> Vec<(
     found
 }
 
-pub struct MapRows {
+pub struct MapRows<'s> {
     pub spans: Vec<Span>,
     /// `sequence(rows)` whose positional rows hold form controls or filtered components.
     pub positional: Vec<Span>,
     /// `collection((item, index) => ...)` or `list(rows, (item, index) => ..., render)`
     /// deriving identity from the row position.
     pub indexed: Vec<Span>,
+    scoping: &'s Scoping,
     sequences: Vec<String>,
     collections: Vec<String>,
     lists: Vec<String>,
 }
-impl MapRows {
-    pub fn new(program: &Program<'_>, import_source: &str) -> Self {
+impl<'s> MapRows<'s> {
+    pub fn new(program: &Program<'_>, scoping: &'s Scoping, import_source: &str) -> Self {
         let names = imported(program, import_source, &["sequence", "collection", "list"]);
         let locals = |name: &str| {
             names
@@ -61,6 +65,7 @@ impl MapRows {
             spans: vec![],
             positional: vec![],
             indexed: vec![],
+            scoping,
             sequences: locals("sequence"),
             collections: locals("collection"),
             lists: locals("list"),
@@ -72,13 +77,14 @@ impl MapRows {
     }
 }
 
-impl<'a> Visit<'a> for MapRows {
+impl<'a> Visit<'a> for MapRows<'_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let Some(Expression::CallExpression(rows)) = call
-            .arguments
-            .first()
-            .and_then(Argument::as_expression)
-            .map(Expression::without_parentheses)
+        if Self::named(call, &self.lists)
+            && let Some(Expression::CallExpression(rows)) = call
+                .arguments
+                .first()
+                .and_then(Argument::as_expression)
+                .map(Expression::without_parentheses)
             && Self::named(rows, &self.sequences)
             && let Some(input) = rows.arguments.first().and_then(Argument::as_expression)
             && !static_rows(input)
@@ -90,14 +96,14 @@ impl<'a> Visit<'a> for MapRows {
         }
         if Self::named(call, &self.collections)
             && let Some(callback) = call.arguments.first().and_then(Argument::as_expression)
-            && uses_index(callback)
+            && uses_index(callback, self.scoping)
         {
             self.indexed.push(call.span);
         }
         if Self::named(call, &self.lists)
             && call.arguments.len() == 3
             && let Some(identity) = call.arguments.get(1).and_then(Argument::as_expression)
-            && uses_index(identity)
+            && uses_index(identity, self.scoping)
         {
             self.indexed.push(identity.span());
         }
@@ -163,7 +169,7 @@ fn derived_rows(expression: &Expression<'_>) -> bool {
                     Some(Expression::NumericLiteral(start)) if start.value == 0.0
                 );
                 match member.static_property_name().and_then(|name| name.as_str()) {
-                    Some("filter") => true,
+                    Some("filter" | "toSorted" | "toReversed" | "toSpliced") => true,
                     Some("slice") => !prefix,
                     _ => derived_rows(member.object()),
                 }
@@ -176,17 +182,29 @@ fn derived_rows(expression: &Expression<'_>) -> bool {
 }
 
 /// An identity callback reading its index parameter keys rows by position.
-fn uses_index(callback: &Expression<'_>) -> bool {
-    struct Reads<'n>(&'n str, bool);
+fn uses_index(callback: &Expression<'_>, scoping: &Scoping) -> bool {
+    struct Reads<'s> {
+        scoping: &'s Scoping,
+        symbol: SymbolId,
+        found: bool,
+    }
     impl<'a> Visit<'a> for Reads<'_> {
         fn visit_identifier_reference(&mut self, id: &IdentifierReference<'a>) {
-            if id.name.as_str() == self.0 {
-                self.1 = true;
+            if id
+                .reference_id
+                .get()
+                .and_then(|r| self.scoping.get_reference(r).symbol_id())
+                == Some(self.symbol)
+            {
+                self.found = true;
             }
         }
-        // Position as the fallback for rows that have no identity yet is a deliberate choice.
+        // Position as the fallback (`row.id ?? i` / `row.id || i`) is a deliberate choice; `&&` is not.
         fn visit_logical_expression(&mut self, logical: &LogicalExpression<'a>) {
             self.visit_expression(&logical.left);
+            if logical.operator == LogicalOperator::And {
+                self.visit_expression(&logical.right);
+            }
         }
     }
     let (parameter, mut reads) = match callback.without_parentheses() {
@@ -199,9 +217,16 @@ fn uses_index(callback: &Expression<'_>) -> bool {
             else {
                 return false;
             };
-            let mut reads = Reads(id.name.as_str(), false);
+            let Some(symbol) = id.symbol_id.get() else {
+                return false;
+            };
+            let mut reads = Reads {
+                scoping,
+                symbol,
+                found: false,
+            };
             reads.visit_arrow_function_body(&function.body);
-            return reads.1;
+            return reads.found;
         }
         Expression::FunctionExpression(function) => {
             let Some(BindingPattern::BindingIdentifier(id)) = function
@@ -212,14 +237,24 @@ fn uses_index(callback: &Expression<'_>) -> bool {
             else {
                 return false;
             };
-            (function, Reads(id.name.as_str(), false))
+            let Some(symbol) = id.symbol_id.get() else {
+                return false;
+            };
+            (
+                function,
+                Reads {
+                    scoping,
+                    symbol,
+                    found: false,
+                },
+            )
         }
         _ => return false,
     };
     if let Some(body) = &parameter.body {
         reads.visit_function_body(body);
     }
-    reads.1
+    reads.found
 }
 
 fn jsx_row(expression: &Expression<'_>) -> bool {
@@ -311,11 +346,70 @@ fn has_attribute(element: &JSXElement<'_>, names: &[&str]) -> bool {
     })
 }
 
+/// True only when an attribute is statically present and truthy (`disabled`, `disabled={true}`, `disabled="disabled"`).
+/// Dynamic `disabled={expr}` and `disabled={false}` remain editable at runtime.
+fn has_static_truthy_attribute(element: &JSXElement<'_>, names: &[&str]) -> bool {
+    element.opening_element.attributes.iter().any(|attribute| {
+        let JSXAttributeItem::Attribute(attribute) = attribute else {
+            return false;
+        };
+        let JSXAttributeName::Identifier(name) = &attribute.name else {
+            return false;
+        };
+        if !names
+            .iter()
+            .any(|expected| name.name.eq_ignore_ascii_case(expected))
+        {
+            return false;
+        }
+        match &attribute.value {
+            None | Some(JSXAttributeValue::StringLiteral(_)) => true,
+            Some(JSXAttributeValue::ExpressionContainer(container)) => {
+                container.expression.as_expression().is_some_and(
+                    |e| matches!(e.without_parentheses(), Expression::BooleanLiteral(b) if b.value),
+                )
+            }
+            _ => false,
+        }
+    })
+}
+
+fn non_editable_input_type(element: &JSXElement<'_>) -> bool {
+    element.opening_element.attributes.iter().any(|attribute| {
+        let JSXAttributeItem::Attribute(attribute) = attribute else {
+            return false;
+        };
+        let JSXAttributeName::Identifier(name) = &attribute.name else {
+            return false;
+        };
+        if !name.name.eq_ignore_ascii_case("type") {
+            return false;
+        }
+        let Some(value) = (match &attribute.value {
+            Some(JSXAttributeValue::StringLiteral(s)) => s.value.as_str(),
+            Some(JSXAttributeValue::ExpressionContainer(c)) => match c.expression.as_expression() {
+                Some(Expression::StringLiteral(s)) => s.value.as_str(),
+                _ => None,
+            },
+            _ => None,
+        }) else {
+            return false;
+        };
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "hidden" | "button" | "submit" | "reset"
+        )
+    })
+}
+
 fn element_controls(element: &JSXElement<'_>) -> bool {
     if let JSXElementName::Identifier(name) = &element.opening_element.name
         && FORM_CONTROLS.contains(&name.name.as_str())
     {
-        return !has_attribute(element, &["disabled", "readonly"]);
+        if name.name == "input" && non_editable_input_type(element) {
+            return false;
+        }
+        return !has_static_truthy_attribute(element, &["disabled", "readonly"]);
     }
     has_attribute(element, &["contenteditable"]) || children_controls(&element.children)
 }
@@ -365,32 +459,41 @@ fn children_stateful(children: &[JSXChild<'_>]) -> bool {
 /// `domMount(fn)` / `domBinding(data, fn)` use `fn` as the binding identity. An inline
 /// function created during render is new on every update, so the DOM resource is torn
 /// down and acquired again each time.
-pub struct InlineBindings {
+pub struct InlineBindings<'s> {
     pub spans: Vec<Span>,
     pub sources_inline: Vec<Span>,
     /// `domBinding(data, setup)` whose setup reads its data once and returns no `update`.
     pub stale_reads: Vec<Span>,
+    scoping: &'s Scoping,
+    /// Local function variables declared inside a render scope (`const setup = (el) => ...`).
+    local_functions: HashSet<SymbolId>,
     /// Module-level setups that read `input()` while acquiring and keep no `update`.
     once_readers: Vec<String>,
     /// Bindings spread into `{ ...domBinding(data, setup), identity }`: a new identity acquires
     /// again, so reading the data once is intended.
     keyed: Vec<Span>,
     views: Vec<String>,
+    observers: Vec<String>,
+    lists: Vec<String>,
     mounts: Vec<String>,
     bindings: Vec<String>,
-    /// Constructors whose result must outlive a render: sources and collections.
+    /// Constructors whose result must outlive a render: sources, collections, and views/components.
     sources: Vec<String>,
     depth: usize,
 }
-impl InlineBindings {
-    pub fn new(program: &Program<'_>, import_source: &str) -> Self {
+impl<'s> InlineBindings<'s> {
+    pub fn new(program: &Program<'_>, scoping: &'s Scoping, import_source: &str) -> Self {
         let mut found = Self {
             spans: vec![],
             sources_inline: vec![],
             stale_reads: vec![],
+            scoping,
+            local_functions: HashSet::new(),
             once_readers: once_readers(program),
             keyed: vec![],
             views: vec![],
+            observers: vec![],
+            lists: vec![],
             mounts: vec![],
             bindings: vec![],
             sources: vec![],
@@ -412,11 +515,17 @@ impl InlineBindings {
                 };
                 let local = specifier.local.name.to_string();
                 match specifier.imported.name().as_str() {
-                    "view" => found.views.push(local),
+                    "view" => {
+                        found.views.push(local.clone());
+                        found.sources.push(local);
+                    }
+                    "observe" => found.observers.push(local),
+                    "list" => found.lists.push(local),
                     "domMount" => found.mounts.push(local),
                     "domBinding" => found.bindings.push(local),
                     "mapSource" | "projectionSource" | "memoProjection" | "clock"
-                    | "collection" => found.sources.push(local),
+                    | "collection" | "component" | "controllerView" | "memoView" | "lazyView"
+                    | "errorBoundary" => found.sources.push(local),
                     _ => {}
                 }
             }
@@ -428,6 +537,22 @@ impl InlineBindings {
             Expression::Identifier(id) => Some(id.name.as_str()),
             _ => None,
         }
+    }
+    fn is_unstable_setup(&self, argument: Option<&Argument<'_>>) -> bool {
+        if inline_function(argument) {
+            return true;
+        }
+        if let Some(Expression::Identifier(id)) = argument
+            .and_then(Argument::as_expression)
+            .map(Expression::without_parentheses)
+            && let Some(sym) = id
+                .reference_id
+                .get()
+                .and_then(|r| self.scoping.get_reference(r).symbol_id())
+        {
+            return self.local_functions.contains(&sym);
+        }
+        false
     }
 }
 fn inline_function(argument: Option<&Argument<'_>>) -> bool {
@@ -443,7 +568,31 @@ fn explicit_identity(call: &CallExpression<'_>) -> bool {
         if options.find_property("identity").is_some())
 }
 
-impl<'a> Visit<'a> for InlineBindings {
+impl<'a> Visit<'a> for InlineBindings<'_> {
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        if self.depth > 0
+            && let BindingPattern::BindingIdentifier(id) = &declarator.id
+            && let Some(sym) = id.symbol_id.get()
+            && declarator.init.as_ref().is_some_and(|e| {
+                matches!(
+                    e.without_parentheses(),
+                    Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+                )
+            })
+        {
+            self.local_functions.insert(sym);
+        }
+        walk::walk_variable_declarator(self, declarator);
+    }
+    fn visit_function(&mut self, func: &Function<'a>, flags: oxc::syntax::scope::ScopeFlags) {
+        if self.depth > 0
+            && let Some(id) = &func.id
+            && let Some(sym) = id.symbol_id.get()
+        {
+            self.local_functions.insert(sym);
+        }
+        walk::walk_function(self, func, flags);
+    }
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         let name = Self::callee(call);
         if name.is_some_and(|name| self.bindings.iter().any(|b| b == name))
@@ -459,6 +608,9 @@ impl<'a> Visit<'a> for InlineBindings {
             self.stale_reads.push(call.span);
         }
         let is_view = name.is_some_and(|name| self.views.iter().any(|v| v == name));
+        let is_render_combinator = name.is_some_and(|name| {
+            self.observers.iter().any(|o| o == name) || self.lists.iter().any(|l| l == name)
+        });
         if self.depth > 0
             && let Some(name) = name
         {
@@ -469,24 +621,36 @@ impl<'a> Visit<'a> for InlineBindings {
             } else {
                 None
             };
-            if argument.is_some_and(inline_function)
+            if argument.is_some_and(|arg| self.is_unstable_setup(arg))
                 && !explicit_identity(call)
                 && !self.keyed.contains(&call.span)
             {
                 self.spans.push(call.span);
             }
-            // A source or collection built during render is new on every
-            // update: its subscription or row cache never carries over.
+            // A source, collection, view or component built during render is new on every
+            // update: its subscription, cache or state never carries over.
             if self.sources.iter().any(|s| s == name) {
                 self.sources_inline.push(call.span);
             }
         }
         if is_view {
             self.depth += 1;
-        }
-        walk::walk_call_expression(self, call);
-        if is_view {
+            walk::walk_call_expression(self, call);
             self.depth -= 1;
+        } else if is_render_combinator {
+            // Arg 0 (`source` / `rows`) is evaluated in the enclosing context; render/select
+            // callbacks (args 1..) execute on every update.
+            self.visit_expression(&call.callee);
+            if let Some(first) = call.arguments.first() {
+                self.visit_argument(first);
+            }
+            self.depth += 1;
+            for arg in call.arguments.iter().skip(1) {
+                self.visit_argument(arg);
+            }
+            self.depth -= 1;
+        } else {
+            walk::walk_call_expression(self, call);
         }
     }
     fn visit_object_expression(&mut self, object: &ObjectExpression<'a>) {
@@ -683,6 +847,27 @@ struct SetupScan<'s> {
     unknown_result: bool,
     returns: usize,
 }
+fn is_effect_expr(expr: &Expression<'_>) -> bool {
+    let mut cur = expr.without_parentheses();
+    loop {
+        match cur {
+            Expression::CallExpression(call) => {
+                if let Some(member) = call.callee.without_parentheses().as_member_expression() {
+                    if member.static_property_name().is_some_and(|n| n == "pipe") {
+                        cur = member.object().without_parentheses();
+                        continue;
+                    }
+                    return matches!(
+                        member.object().without_parentheses(),
+                        Expression::Identifier(id) if id.name == "Effect"
+                    );
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+}
 impl SetupScan<'_> {
     fn result(&mut self, value: Option<&Expression<'_>>) {
         self.returns += 1;
@@ -696,7 +881,9 @@ impl SetupScan<'_> {
                     self.unknown_result = true;
                 }
             }
-            // A variable, a call or an Effect may carry `update` or keep reading input.
+            // An Effect-based binding never runs `update` on data changes (mount.ts skips fibers).
+            Some(expr) if is_effect_expr(expr) => {}
+            // A variable or other call may carry `update`.
             Some(_) => self.unknown_result = true,
         }
     }
@@ -707,6 +894,42 @@ impl<'a> Visit<'a> for SetupScan<'_> {
             && id.name == self.input
         {
             self.reads = true;
+        }
+        // `Effect.sync(() => input())` / `Effect.gen(function* () { input() })` runs once at acquire.
+        if let Some(member) = call.callee.without_parentheses().as_member_expression()
+            && matches!(
+                member.object().without_parentheses(),
+                Expression::Identifier(id) if id.name == "Effect"
+            )
+            && member
+                .static_property_name()
+                .and_then(|n| n.as_str())
+                .is_some_and(|n| matches!(n, "sync" | "gen" | "suspend" | "try"))
+            && let Some(arg) = call.arguments.first().and_then(Argument::as_expression)
+        {
+            match arg.without_parentheses() {
+                Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
+                    ArrowFunctionBody::FunctionBody(body) => {
+                        for stmt in &body.statements {
+                            self.visit_statement(stmt);
+                        }
+                    }
+                    body => {
+                        if let Some(expr) = body.as_expression() {
+                            self.visit_expression(expr);
+                        }
+                    }
+                },
+                Expression::FunctionExpression(func) => {
+                    if let Some(body) = &func.body {
+                        for stmt in &body.statements {
+                            self.visit_statement(stmt);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
         }
         walk::walk_call_expression(self, call);
     }

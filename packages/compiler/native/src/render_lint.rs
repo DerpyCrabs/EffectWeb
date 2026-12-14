@@ -276,6 +276,30 @@ impl<'a> Analyzer<'a, '_> {
             self.error = Some(issue);
         }
     }
+    fn local_owned_container(&self, id: SymbolId) -> bool {
+        let is_fresh_literal = |e: &Expression<'_>| {
+            matches!(
+                unwrap(e),
+                Expression::ArrayExpression(_) | Expression::ObjectExpression(_)
+            )
+        };
+        let Some(decl) = self.index.declarators.get(&id) else {
+            return false;
+        };
+        if !decl.init.as_ref().is_some_and(is_fresh_literal) {
+            return false;
+        }
+        for assign in &self.index.assignments {
+            if let AssignmentTarget::AssignmentTargetIdentifier(target) = &assign.left
+                && self.index.symbol(target) == Some(id)
+                && (assign.operator != AssignmentOperator::Assign
+                    || !is_fresh_literal(&assign.right))
+            {
+                return false;
+            }
+        }
+        true
+    }
     fn local(&self, id: SymbolId) -> bool {
         self.scopes
             .iter()
@@ -294,12 +318,20 @@ impl<'a> Analyzer<'a, '_> {
                 && !flags.is_const_variable()
                 && !flags.is_function_scoped_declaration())
         {
-            // Mutation of a scalar local is legal. Its original initializer cannot
-            // prove that its later value is an owned object or a callable.
-            Value::unknown(format!(
-                "Mutable capture {} is not a model dependency. Pass immutable data through the model.",
-                self.index.scoping.symbol_name(id)
-            ))
+            let name = self.index.scoping.symbol_name(id);
+            // A local `let` initialized and reassigned only to fresh array/object literals
+            // (e.g. `let points = []; ...; points = []; points.push(...)`) is owned data.
+            if self.local(id) && self.local_owned_container(id) {
+                Value::owned(true)
+            } else if self.local(id) {
+                Value::unknown(format!(
+                    "Reassigned local variable {name} cannot be proven pure when called or mutated. Use const or an inline helper."
+                ))
+            } else {
+                Value::unknown(format!(
+                    "Mutable capture {name} is not a model dependency. Pass immutable data through the model."
+                ))
+            }
         } else if let Some((module, path)) = self.index.imports.get(&id) {
             Value::new(Kind::Import(module.clone(), path.clone()))
         } else if let Some(function) = self.index.functions.get(&id) {
@@ -1426,8 +1458,10 @@ impl<'a> Analyzer<'a, '_> {
                             (Some("domMount"), 0) | (Some("domBinding"), 1) => {
                                 Some(Phase::Host)
                             }
-                            // Render callbacks run while rendering, with the same purity rules.
-                            (Some("observe" | "list"), 1) => Some(phase),
+                            // Render callbacks run while rendering, with the same purity rules:
+                            // `list(rows, render)`, `list(rows, key, render)`, `observe(src, render)`,
+                            // and `observe(src, select, render, equals?)`.
+                            (Some("list"), 1 | 2) | (Some("observe"), 1..=3) => Some(phase),
                             _ => None,
                         }
                     } else if module == "effect" || module.starts_with("effect/") { Some(phase) } else { None };
@@ -1474,7 +1508,11 @@ impl<'a> Analyzer<'a, '_> {
                 let supplied=!value.reads.is_empty();
                 // `model.actions.add(…)` calls a controller method; it is not `Set.add` on a snapshot.
                 let action=receiver.source.as_ref().is_some_and(|(_,path)|matches!(path.last(),Some(Some(name)) if name=="actions"));
-                if mutator(&method)&&!action{self.check_mutation(&receiver,span,&method,phase);if self.error.is_some(){return;}}
+                // `Date.prototype.setMonth(...)` takes numeric arguments; `calendar.setMonth({ ... })` is a controller action.
+                let date_setter_on_object = phase != Phase::Render
+                    && date_mutator(&method)
+                    && arguments.first().is_some_and(|a| matches!(a.kind, Kind::Object(..)));
+                if mutator(&method)&&!action&&!date_setter_on_object{self.check_mutation(&receiver,span,&method,phase);if self.error.is_some(){return;}}
                 if !(mutator(&method) || phase != Phase::Render || pure_method(&method) || supplied || receiver.native_type==Some("Intl.Segmenter")&&method=="segment"){self.fail(Issue::unknown(span,format!("the target of method {method}. Use a stable helper with immutable model inputs.")));}
                 for argument in arguments{if argument.callable(){let mut input=Value::data().with_reads(&receiver);
                     if receiver.ownership==Ownership::Deep { input.kind=Kind::Native;input.ownership=Ownership::Deep; }
@@ -1533,23 +1571,10 @@ fn may_alias(e: &Expression<'_>) -> bool {
         _ => false,
     }
 }
-fn mutator(name: &str) -> bool {
+fn date_mutator(name: &str) -> bool {
     matches!(
         name,
-        "push"
-            | "pop"
-            | "shift"
-            | "unshift"
-            | "splice"
-            | "sort"
-            | "reverse"
-            | "copyWithin"
-            | "fill"
-            | "set"
-            | "add"
-            | "delete"
-            | "clear"
-            | "setTime"
+        "setTime"
             | "setDate"
             | "setFullYear"
             | "setMonth"
@@ -1558,6 +1583,25 @@ fn mutator(name: &str) -> bool {
             | "setSeconds"
             | "setMilliseconds"
     )
+}
+fn mutator(name: &str) -> bool {
+    date_mutator(name)
+        || matches!(
+            name,
+            "push"
+                | "pop"
+                | "shift"
+                | "unshift"
+                | "splice"
+                | "sort"
+                | "reverse"
+                | "copyWithin"
+                | "fill"
+                | "set"
+                | "add"
+                | "delete"
+                | "clear"
+        )
 }
 fn pure_method(name: &str) -> bool {
     matches!(
@@ -1652,6 +1696,7 @@ fn pure_method(name: &str) -> bool {
             | "format"
             | "formatToParts"
             | "resolvedOptions"
+            | "getAll"
     )
 }
 fn known_global(root: &str, path: &[String]) -> bool {
@@ -1663,10 +1708,30 @@ fn known_global(root: &str, path: &[String]) -> bool {
             | "Number"
             | "Boolean"
             | "BigInt"
+            | "Symbol"
             | "Object"
             | "Array"
             | "RegExp"
             | "Intl"
+            | "Error"
+            | "TypeError"
+            | "RangeError"
+            | "SyntaxError"
+            | "Uint8Array"
+            | "Int8Array"
+            | "Uint16Array"
+            | "Int16Array"
+            | "Uint32Array"
+            | "Int32Array"
+            | "Float32Array"
+            | "Float64Array"
+            | "Uint8ClampedArray"
+            | "BigInt64Array"
+            | "BigUint64Array"
+            | "ArrayBuffer"
+            | "DataView"
+            | "atob"
+            | "btoa"
             | "encodeURI"
             | "encodeURIComponent"
             | "decodeURI"
@@ -2171,6 +2236,19 @@ impl<'a> Visit<'a> for Analyzer<'a, '_> {
                 "TypeError",
                 "RangeError",
                 "SyntaxError",
+                "Uint8Array",
+                "Int8Array",
+                "Uint16Array",
+                "Int16Array",
+                "Uint32Array",
+                "Int32Array",
+                "Float32Array",
+                "Float64Array",
+                "Uint8ClampedArray",
+                "BigInt64Array",
+                "BigUint64Array",
+                "ArrayBuffer",
+                "DataView",
             ]
             .contains(&root.as_str())
                 && path.is_empty()
@@ -2256,7 +2334,20 @@ impl<'a> Visit<'a> for Analyzer<'a, '_> {
         let n = self.alloc(n);
         if let Some(JSXAttributeValue::ExpressionContainer(container)) = &n.value {
             if let Some(e) = container.expression.as_expression() {
+                let is_event_prop = match &n.name {
+                    JSXAttributeName::Identifier(id) => {
+                        let name = id.name.as_str();
+                        name.starts_with("on")
+                            && name.as_bytes().get(2).is_some_and(u8::is_ascii_uppercase)
+                    }
+                    JSXAttributeName::NamespacedName(ns) => ns.namespace.name.as_str() == "on",
+                };
+                let previous = self.attribute_phase;
+                if self.attribute_phase == Phase::Callback && is_event_prop {
+                    self.attribute_phase = Phase::Event;
+                }
                 self.recover(|analyzer| analyzer.attribute_value(e));
+                self.attribute_phase = previous;
             }
         } else {
             walk::walk_jsx_attribute(self, n);

@@ -55,7 +55,7 @@ export const Chat = controllerView(
 );
 ```
 
-`identity` creates a fresh controller when `chatId` changes. `receive` is optional. `lifetime` is what the placement releases: the owner, or any object with `dispose` and an optional awaited `close`. Use `beforeDispose` for a controller-specific hook that runs before the lifetime is released. Everything else the controller returns, including a method named `dispose`, reaches the view as an action. To declare the view separately, type it with `ControllerModel<typeof chatController>`.
+`identity` creates a fresh controller when `chatId` changes (arrays and tuples such as `[props.kind, props.id]` are compared element by element). `receive` is optional. A `modelOwner(...)` created synchronously inside the controller factory automatically inherits the mount's Effect runtime and `onError` handler unless overridden. `lifetime` is what the placement releases: the owner, or any object with `dispose` and an optional awaited `close`. Use `beforeDispose` for a controller-specific hook that runs before the lifetime is released. Everything else the controller returns, including a method named `dispose`, reaches the view as `model.actions` (returning an action name that conflicts with `Model['actions']` is a type error). A `controllerView` with no props defaults to `Record<string, never>`. To declare the view separately, type it with `ControllerModel<typeof chatController>`.
 
 ## The model owner
 

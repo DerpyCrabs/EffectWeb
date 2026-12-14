@@ -56,6 +56,8 @@ export interface QueryCacheOptions {
    * finish into the cache (the default), `cancel` interrupts it. A query's own `unused` wins.
    */
   readonly unused?: 'retain' | 'cancel' | undefined;
+  /** Reporter for observer errors and unexpected query defects. Defaults to `console.error`. */
+  readonly onDefect?: (cause: unknown) => void;
 }
 /**
  * A shared query cache. `context` supplies the services loaders require and the clock used for
@@ -123,11 +125,12 @@ function createQueryCache<R>(
   const staleEntries = new Set<ResourceEntry>();
   const pending = new Set<ResourceEntry>();
   let generationChanged = false;
+  const report = options.onDefect ?? reportError;
   const call = (listener: () => void) => {
     try {
       listener();
     } catch (error) {
-      reportSafely(reportError, error);
+      reportSafely(report, error);
     }
   };
   const notifyEntry = (entry: ResourceEntry) => {
@@ -211,7 +214,7 @@ function createQueryCache<R>(
             }),
           ).pipe(Effect.ensuring(Effect.sync(finish))),
         ).addObserver((exit) => {
-          if (Exit.isFailure(exit)) reportSafely(reportError, exit.cause);
+          if (Exit.isFailure(exit)) reportSafely(report, exit.cause);
         });
       },
     };
@@ -446,8 +449,9 @@ function createQueryCache<R>(
     batch,
     getQueryData<Args, A, E>(
       definition: Query<Args, A, E, R | Scope.Scope>,
-      args: Args,
+      ...selection: [Args] | []
     ): A | undefined {
+      const args = selection.length ? selection[0] : (true as Args);
       return resources.get(queryKey(definition, args))?.value?.value as A | undefined;
     },
     invalidateGroup(group) {
@@ -466,9 +470,26 @@ function createQueryCache<R>(
     },
     prefetch<Args, A, E>(
       definition: Query<Args, A, E, R | Scope.Scope>,
-      args: Args,
-      options?: { readonly refresh?: boolean },
+      ...rest: unknown[]
     ): Effect.Effect<A, E> {
+      let args: Args;
+      let options: { readonly refresh?: boolean } | undefined;
+      if (rest.length === 0) {
+        args = true as Args;
+      } else if (
+        rest.length === 1 &&
+        rest[0] !== true &&
+        typeof rest[0] === 'object' &&
+        rest[0] !== null &&
+        'refresh' in rest[0] &&
+        queryDefinition(definition).load.length === 0
+      ) {
+        args = true as Args;
+        options = rest[0] as { readonly refresh?: boolean };
+      } else {
+        args = rest[0] as Args;
+        options = rest[1] as { readonly refresh?: boolean } | undefined;
+      }
       return Effect.suspend(() => {
         checkWritable();
         const entry = selectQuery(definition, args);
@@ -493,9 +514,10 @@ function createQueryCache<R>(
     },
     setQueryData<Args, A, E>(
       definition: Query<Args, A, E, R | Scope.Scope>,
-      args: Args,
-      value: A,
+      ...rest: [Args, A] | [A]
     ): A {
+      const args = rest.length === 1 ? (true as Args) : rest[0];
+      const value = rest.length === 1 ? rest[0] : rest[1];
       checkWritable();
       const { entry } = acquireQuery(definition, args);
       const previous = entry.value;
@@ -508,9 +530,10 @@ function createQueryCache<R>(
     },
     updateQueryData<Args, A, E>(
       definition: Query<Args, A, E, R | Scope.Scope>,
-      args: Args,
-      update: (previous: A) => A | undefined,
+      ...rest: [Args, (previous: A) => A | undefined] | [(previous: A) => A | undefined]
     ): A | undefined {
+      const args = rest.length === 1 ? (true as Args) : rest[0];
+      const update = rest.length === 1 ? rest[0] : rest[1];
       checkWritable();
       queryDefinition(definition);
       protectSnapshot(args);
@@ -563,6 +586,7 @@ function createQueryCache<R>(
   };
   registerCache(cache, {
     disposed: () => disposed,
+    report,
     refresh: (entry) => refresh(entry as ResourceEntry),
     revision: (definition, args) => resources.get(queryKey(definition, args))?.revision,
     retain: (entry) => retain(entry as ResourceEntry),
@@ -586,7 +610,7 @@ export interface QueryCache<R = never> {
   batch(work: () => void): void;
   getQueryData<Args, A, E>(
     definition: Query<Args, A, E, R | Scope.Scope>,
-    args: NoInfer<Args>,
+    ...args: [NoInfer<Args>] | ([Args] extends [true] ? [] : never)
   ): A | undefined;
   invalidateGroup(group: QueryGroup): void;
   /** Cancel requests while retaining the last success. Explicit refresh restarts them. */
@@ -599,12 +623,17 @@ export interface QueryCache<R = never> {
     args: NoInfer<Args>,
     options?: { readonly refresh?: boolean },
   ): Effect.Effect<A, E>;
+  prefetch<A, E>(
+    definition: Query<true, A, E, R | Scope.Scope>,
+    options?: { readonly refresh?: boolean },
+  ): Effect.Effect<A, E>;
   /** Publish a protected success, including undefined, and supersede any pending load for this key. */
   setQueryData<Args, A, E>(
     definition: Query<Args, A, E, R | Scope.Scope>,
     args: NoInfer<Args>,
     value: NoInfer<A>,
   ): A;
+  setQueryData<A, E>(definition: Query<true, A, E, R | Scope.Scope>, value: NoInfer<A>): A;
   /**
    * Update an existing success, including one retained during refresh or failure, and supersede its load.
    * No success or an undefined updater return skips the write. Use setQueryData to seed or store undefined.
@@ -613,6 +642,10 @@ export interface QueryCache<R = never> {
   updateQueryData<Args, A, E>(
     definition: Query<Args, A, E, R | Scope.Scope>,
     args: NoInfer<Args>,
+    update: (previous: A) => NoInfer<A> | undefined,
+  ): A | undefined;
+  updateQueryData<A, E>(
+    definition: Query<true, A, E, R | Scope.Scope>,
     update: (previous: A) => NoInfer<A> | undefined,
   ): A | undefined;
   invalidateQuery<Args, A, E>(

@@ -186,7 +186,8 @@ pub fn compile_source(source: &str, filename: &str, options: &str) -> Result<Str
                 }
             }
         }
-        let mut rows = list_identity::MapRows::new(&program, import_source);
+        let mut rows =
+            list_identity::MapRows::new(&program, semantic.semantic.scoping(), import_source);
         rows.visit_program(&program);
         for span in rows.positional {
             let mut diagnostic = lower::diagnostic(
@@ -256,7 +257,11 @@ pub fn compile_source(source: &str, filename: &str, options: &str) -> Result<Str
             diagnostic.code = "EW1006".into();
             diagnostics.push(diagnostic);
         }
-        let mut bindings = list_identity::InlineBindings::new(&program, import_source);
+        let mut bindings = list_identity::InlineBindings::new(
+            &program,
+            semantic.semantic.scoping(),
+            import_source,
+        );
         bindings.visit_program(&program);
         bindings.spans.extend(list_identity::factory_bindings(
             &program,
@@ -292,7 +297,7 @@ pub fn compile_source(source: &str, filename: &str, options: &str) -> Result<Str
                 source,
                 filename,
                 span,
-                "This is created during render, so every update rebuilds it: a source resubscribes, a collection or projection loses its cache. Create it once at module or controller scope (const total = mapSource(owner.source, (s) => s.total); const byCode = collection(...)) and use that inside the view, or write the identity inline with list(rows, identity, render).",
+                "This is created during render, so every update rebuilds it: a view or component resets its state, a source resubscribes, a collection or projection loses its cache. Declare it once at module or controller scope (or use observe(source, select, render) for an inline projection and list(rows, identity, render) for an inline key).",
             );
             diagnostic.code = "EW3004".into();
             diagnostic.category = "identity".into();

@@ -2,6 +2,53 @@
 use crate::{analysis::Index, owned_work::MUTATORS};
 use oxc::{ast::ast::*, span::Span};
 
+fn object_property<'a>(record: &'a ObjectExpression<'a>, name: &str) -> Option<&'a Expression<'a>> {
+    for prop in record.properties.iter().rev() {
+        let key = prop.key()?;
+        if key.is_computed() {
+            return None;
+        }
+        if key.static_name()? == name {
+            return Some(&prop.as_property()?.value);
+        }
+    }
+    None
+}
+
+fn find_destructured_key<'a>(
+    pattern: &'a BindingPattern<'a>,
+    target: oxc::syntax::symbol::SymbolId,
+) -> Option<Vec<&'a str>> {
+    match pattern {
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                if prop.key.is_computed() {
+                    continue;
+                }
+                let name_str: &'a str = match &prop.key {
+                    PropertyKey::StaticIdentifier(id) => id.name.as_str(),
+                    PropertyKey::StringLiteral(s) => s.value.as_str()?,
+                    _ => continue,
+                };
+                match &prop.value {
+                    BindingPattern::BindingIdentifier(id) if id.symbol_id.get() == Some(target) => {
+                        return Some(vec![name_str]);
+                    }
+                    other => {
+                        if let Some(mut rest) = find_destructured_key(other, target) {
+                            rest.insert(0, name_str);
+                            return Some(rest);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        BindingPattern::AssignmentPattern(assign) => find_destructured_key(&assign.left, target),
+        _ => None,
+    }
+}
+
 fn resolve<'a>(index: &Index<'a, '_>, mut expr: &'a Expression<'a>) -> Option<&'a Expression<'a>> {
     // Bound alias chains, including cycles in invalid input.
     for _ in 0..32 {
@@ -34,6 +81,24 @@ fn shape<'a>(
     if depth == 0 {
         return None;
     }
+    let inner = expr.get_inner_expression();
+    if let Expression::Identifier(id) = inner
+        && let Some(symbol) = index.symbol(id)
+        && index.scoping.symbol_flags(symbol).is_const_variable()
+        && let Some(decl) = index.declarators.get(&symbol)
+        && !matches!(decl.id, BindingPattern::BindingIdentifier(_))
+        && let Some(init) = decl.init.as_ref()
+        && let Some(path) = find_destructured_key(&decl.id, symbol)
+    {
+        let mut current = shape(index, init, source, depth - 1)?;
+        for key in path {
+            let Expression::ObjectExpression(record) = current else {
+                return None;
+            };
+            current = resolve(index, object_property(record, key)?)?;
+        }
+        return Some(current);
+    }
     match resolve(index, expr)? {
         Expression::CallExpression(read) if read.arguments.is_empty() => {
             let method = read.callee.as_member_expression()?;
@@ -62,19 +127,22 @@ fn shape<'a>(
         }
         expr => {
             let member = expr.as_member_expression()?;
-            let name = member.static_property_name()?;
-            let Expression::ObjectExpression(record) =
-                shape(index, member.object(), source, depth - 1)?
-            else {
-                return None;
-            };
-            for prop in record.properties.iter().rev() {
-                let key = prop.key()?;
-                if key.is_computed() {
+            if let Some(name) = member.static_property_name() {
+                let Expression::ObjectExpression(record) =
+                    shape(index, member.object(), source, depth - 1)?
+                else {
                     return None;
-                }
-                if key.static_name()? == name {
-                    return resolve(index, &prop.as_property()?.value);
+                };
+                return resolve(index, object_property(record, name.as_str()?)?);
+            }
+            // Indexed access into an array field (e.g. `owner.read().rows[0].x = 2`)
+            if let Expression::ArrayExpression(arr) =
+                shape(index, member.object(), source, depth - 1)?
+            {
+                for elem in &arr.elements {
+                    if let Some(e) = elem.as_expression() {
+                        return resolve(index, e);
+                    }
                 }
             }
             None
@@ -106,6 +174,16 @@ pub fn check(index: &Index<'_, '_>, source: &str) -> Vec<Span> {
             )
         {
             spans.push(assignment.span);
+        }
+    }
+    for update in &index.updates {
+        if let Some(member) = update.argument.as_member_expression()
+            && matches!(
+                shape(index, member.object(), source, 32),
+                Some(Expression::ObjectExpression(_) | Expression::ArrayExpression(_))
+            )
+        {
+            spans.push(update.span);
         }
     }
     spans

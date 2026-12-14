@@ -48,7 +48,6 @@ describe('native part binding composition', () => {
     owner.patch({ use: binding('second', 3) });
     expect(events).toEqual([
       'first:acquire:1',
-      'first:update:1',
       'first:update:2',
       'first:dispose',
       'second:acquire:3',

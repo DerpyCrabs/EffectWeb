@@ -470,7 +470,7 @@ it.each([
   [
     'a computed member depends on the object it indexes',
     `view((model) => <ul>{list(model.rows, (r) => <li>{model.byId[r.id].name}</li>)}</ul>);`,
-    [',[_ew_c0,model?.byId],false)'],
+    [',[_ew_c0,model?.byId],false,["record",1,"id"])'],
   ],
   [
     'types are not values',

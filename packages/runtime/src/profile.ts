@@ -85,6 +85,7 @@ interface Session {
   restore: Array<() => void>;
 }
 let session: Session | undefined;
+export const profilingActive = (): boolean => session !== undefined && session.end === undefined;
 const now = () => performance.now();
 function limit(value: number | undefined, fallback: number) {
   if (value === undefined) return fallback;

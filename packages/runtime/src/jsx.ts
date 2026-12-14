@@ -1,7 +1,7 @@
 import type { HtmlAttributes } from './html-attributes.js';
 import type { SvgAttributes, SvgPresentationAttributes } from './svg-attributes.js';
 import type { CompiledContent } from './dom.js';
-import type { DomMount } from './mount.js';
+import type { DomMountInput } from './mount.js';
 import type { OwnedRun } from './owner.js';
 import type * as Effect from 'effect/Effect';
 import type * as Scope from 'effect/Scope';
@@ -36,7 +36,71 @@ export namespace JSX {
     event: E & { currentTarget: T; target: EventTarget & globalThis.Element },
   ) => EventResult;
   export type EventHandlerUnion<T, E extends Event> = EventHandler<T, E>;
-  export type CSSProperties = { [property: string]: string | number | undefined | null };
+  type CamelToKebab<S extends string> = S extends `${infer Head}${infer Tail}`
+    ? Tail extends Uncapitalize<Tail>
+      ? `${Lowercase<Head>}${CamelToKebab<Tail>}`
+      : `${Lowercase<Head>}-${CamelToKebab<Tail>}`
+    : S;
+  type StandardCSSKey = Exclude<
+    {
+      [K in keyof CSSStyleDeclaration]: K extends string
+        ? CSSStyleDeclaration[K] extends string
+          ? K
+          : never
+        : never;
+    }[keyof CSSStyleDeclaration],
+    'cssText' | 'cssFloat'
+  >;
+  type CSSPropertyName =
+    | StandardCSSKey
+    | CamelToKebab<StandardCSSKey>
+    | 'float'
+    | 'userSelect'
+    | 'user-select'
+    | 'webkitLineClamp'
+    | '-webkit-line-clamp'
+    | 'webkitBoxOrient'
+    | '-webkit-box-orient'
+    | 'webkitAppRegion'
+    | '-webkit-app-region'
+    | 'webkitUserSelect'
+    | '-webkit-user-select'
+    | 'webkitBackdropFilter'
+    | '-webkit-backdrop-filter'
+    | 'webkitMaskImage'
+    | '-webkit-mask-image'
+    | 'webkitMaskSize'
+    | '-webkit-mask-size'
+    | 'webkitMaskPosition'
+    | '-webkit-mask-position'
+    | 'webkitMaskRepeat'
+    | '-webkit-mask-repeat'
+    | 'webkitFontSmoothing'
+    | '-webkit-font-smoothing'
+    | 'mozOsxFontSmoothing'
+    | '-moz-osx-font-smoothing'
+    | 'scrollbarGutter'
+    | 'scrollbar-gutter'
+    | 'scrollbarWidth'
+    | 'scrollbar-width'
+    | 'scrollbarColor'
+    | 'scrollbar-color'
+    | 'textWrap'
+    | 'text-wrap'
+    | 'fieldSizing'
+    | 'field-sizing'
+    | 'anchorName'
+    | 'anchor-name'
+    | 'positionAnchor'
+    | 'position-anchor';
+  export type CSSProperties = {
+    [K in CSSPropertyName]?: string | number | undefined | null;
+  } & {
+    [custom: `--${string}`]: string | number | undefined | null;
+    [webkit: `-webkit-${string}`]: string | number | undefined | null;
+    [moz: `-moz-${string}`]: string | number | undefined | null;
+    [webkitCamel: `Webkit${string}`]: string | number | undefined | null;
+  };
   /** Standard event payloads not yet declared by the minimum supported TypeScript DOM library. */
   export interface CommandEvent extends Event {
     readonly command: string;
@@ -230,7 +294,7 @@ export namespace JSX {
       class?: string | undefined;
       classList?: Record<string, boolean | undefined> | undefined;
       style?: string | CSSProperties | undefined;
-      use?: DomMount<T & globalThis.Element> | undefined;
+      use?: DomMountInput<T & globalThis.Element>;
       role?: string | undefined;
       nonce?: string | undefined;
       tabindex?: number | undefined;

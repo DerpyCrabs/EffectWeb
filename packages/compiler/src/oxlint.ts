@@ -1,4 +1,4 @@
-import { diagnose, lint, type CompilerOptions, type Diagnostic } from './compile.js';
+import { lint, type CompilerOptions, type Diagnostic } from './compile.js';
 import { isCompilerFile } from './files.js';
 
 type Source = { text: string };
@@ -19,7 +19,6 @@ const results = new WeakMap<
   { text: string; diagnostics: Map<string, readonly Diagnostic[]> }
 >();
 function rule(category: Diagnostic['category'] | 'errors' | 'render-safety' | 'bindings') {
-  const heuristic = category === 'render-safety' || category === 'identity';
   return {
     meta: {
       type:
@@ -44,15 +43,13 @@ function rule(category: Diagnostic['category'] | 'errors' | 'render-safety' | 'b
             cached = { text: context.sourceCode.text, diagnostics: new Map() };
             results.set(context.sourceCode, cached);
           }
-          const key = `${context.filename}\0${importSource}\0${heuristic}`;
+          // `lint()` already runs JSX lowering (EW1001) alongside semantic lints, so one
+          // native pass per file feeds `valid-view`, `render-safety`, and `identity`.
+          const key = `${context.filename}\0${importSource}`;
           let diagnostics = cached.diagnostics.get(key);
           if (!diagnostics) {
             try {
-              diagnostics = (heuristic ? lint : diagnose)(
-                context.sourceCode.text,
-                context.filename,
-                { importSource },
-              );
+              diagnostics = lint(context.sourceCode.text, context.filename, { importSource });
             } catch (error) {
               // Parser failures and unavailable native binaries must not silently pass lint.
               diagnostics = [
@@ -74,13 +71,13 @@ function rule(category: Diagnostic['category'] | 'errors' | 'render-safety' | 'b
           for (const diagnostic of diagnostics) {
             const selected =
               category === 'render-safety'
-                ? ['EW1000', 'EW1003', 'EW1004', 'EW1005', 'EW1006', 'EW1007', 'EW2001'].includes(
+                ? ['EW1003', 'EW1004', 'EW1005', 'EW1006', 'EW1007', 'EW2001'].includes(
                     diagnostic.code,
                   )
                 : category === 'identity'
-                  ? diagnostic.category === 'identity' || diagnostic.code === 'EW1000'
+                  ? diagnostic.category === 'identity'
                   : category === 'errors'
-                    ? diagnostic.severity === 'error'
+                    ? diagnostic.code === 'EW1000' || diagnostic.code === 'EW1001'
                     : diagnostic.category === category;
             if (!selected) continue;
             context.report({

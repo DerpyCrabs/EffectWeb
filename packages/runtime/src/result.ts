@@ -12,5 +12,11 @@ export const resourceError = (
 ): string | undefined => {
   if (!AsyncResult.isFailure(result)) return undefined;
   const error = Cause.squash(result.cause);
-  return error instanceof Error ? error.message : String(error);
+  if (error instanceof Error) return error.message;
+  if (typeof error === 'object' && error !== null) {
+    const record = error as { readonly message?: unknown; readonly _tag?: unknown };
+    if (typeof record.message === 'string' && record.message) return record.message;
+    if (typeof record._tag === 'string' && record._tag) return record._tag;
+  }
+  return String(error);
 };

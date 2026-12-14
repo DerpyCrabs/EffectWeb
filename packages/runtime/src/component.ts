@@ -1,3 +1,4 @@
+import { equalIdentity } from './command-key.js';
 import { ownerDocument } from './dom-document.js';
 import * as Cause from 'effect/Cause';
 import * as Effect from 'effect/Effect';
@@ -23,6 +24,7 @@ import { defaultUiRuntime, uiRuntime, type UiRuntime } from './runtime.js';
 import {
   createModelOwner,
   ownedTask,
+  withOwnerDefaults,
   type ModelOwner,
   type RunWithDiscard,
   type RunPolicy,
@@ -35,8 +37,9 @@ type Services<R> = [R] extends [never]
   ? { readonly context?: Context.Context<never> }
   : { readonly context: Context.Context<R> };
 type Identity<Props> = { readonly identity?: (props: Props) => unknown };
-// An `init` without a parameter leaves Props uninferred; the view then sees `unknown` props.
-type Known<Props> = [Props] extends [never] ? unknown : Props;
+// An `init` without a parameter leaves Props uninferred; default to an empty props object
+// so prop-less components reject accidental bogus attributes instead of accepting `unknown`.
+type Known<Props> = [Props] extends [never] ? Record<string, never> : Props;
 /** The model a component renders: its own state plus the parent's props, added by the runtime. */
 type Placed<Props, State> = State & { readonly props: Known<Props> };
 /** `init` returns the component's own state; a `props` field there is a mistake the type names. */
@@ -49,9 +52,9 @@ type Published<State> = ModelFields<NoInfer<State>>;
 /** A shallow patch of a component's own fields; `props` belongs to the runtime. */
 export type FieldsPatch<State> = Partial<State> & { readonly props?: never };
 /** The owner behind a fields component: its fields, plus work owned by the placement. */
-export interface ComponentOwner<State extends object> extends Pick<
-  ModelOwner<State>,
-  'read' | 'run' | 'task' | 'cancel' | 'awaitIdle' | 'own' | 'disposed'
+export interface ComponentOwner<State extends object, R = never> extends Pick<
+  ModelOwner<State, R>,
+  'read' | 'edit' | 'run' | 'task' | 'cancel' | 'awaitIdle' | 'own' | 'disposed'
 > {
   readonly patch: Send<FieldsPatch<State>>;
 }
@@ -73,7 +76,12 @@ type FieldsMessage =
  *
  * `identity` recreates the component when the entity behind the props changes.
  */
-export function component<Props, State extends object, Message, R = never>(
+export function component<
+  Props = Record<string, never>,
+  State extends object = object,
+  Message = never,
+  R = never,
+>(
   definition: Identity<Props> & {
     readonly init: (props: Props) => OwnState<State>;
     readonly subscriptions?: (
@@ -92,20 +100,20 @@ export function component<Props, State extends object, Message, R = never>(
   } & Services<R>,
   view: View<Placed<Props, Published<State>>, Message>,
 ): View<Props, never>;
-export function component<Props, State extends object>(
+export function component<Props = Record<string, never>, State extends object = object, R = never>(
   definition: Identity<Props> & {
     readonly init: (props: Props) => OwnState<State>;
     readonly update?: never;
-  },
+  } & Services<R>,
   view: Pick<View<Placed<Props, Published<State>>, FieldsPatch<Published<State>>>, 'build'>,
 ): View<Props, never>;
-export function component<Props, State extends object>(
+export function component<Props = Record<string, never>, State extends object = object, R = never>(
   definition: Identity<Props> & {
     readonly init: (props: Props) => OwnState<State>;
     readonly update?: never;
-  },
+  } & Services<R>,
   view: (
-    owner: ComponentOwner<Published<State>>,
+    owner: ComponentOwner<Published<State>, R>,
   ) => View<Placed<Props, Published<State>>, FieldsPatch<Published<State>>>,
 ): View<Props, never>;
 export function component(definition: object, view: unknown): View<unknown, never> {
@@ -120,19 +128,24 @@ export function component(definition: object, view: unknown): View<unknown, neve
 }
 
 function fieldsComponent(
-  definition: Identity<unknown> & { readonly init: (props: unknown) => object },
+  definition: Identity<unknown> & {
+    readonly init: (props: unknown) => object;
+    readonly context?: Context.Context<unknown>;
+  },
   view:
     | View<{ readonly props: unknown }, Partial<object>>
     | ((owner: ComponentOwner<object>) => View<{ readonly props: unknown }, Partial<object>>),
 ): View<unknown, never> {
   type Model = { props: unknown };
+  const services = definition.context ? uiRuntime(definition.context) : undefined;
   const instances = new WeakMap<
     Program<Model, Partial<object>>,
     { readonly receive: (props: unknown) => void; readonly owner: ComponentOwner<object> }
   >();
   return programView<unknown, Model, Partial<object>>({
     ...(definition.identity ? { identity: definition.identity } : {}),
-    create(props, runtime, report) {
+    create(props, ownerRuntime, report) {
+      const runtime = (services ?? ownerRuntime) as UiRuntime<never>;
       const source = createProgram<Model, FieldsMessage>({
         initial: { ...definition.init(props), props },
         onDefect: report,
@@ -160,10 +173,18 @@ function fieldsComponent(
       };
       const patch = (fields: Partial<object>) => source.send({ type: 'Fields', fields });
       const read = () => source.model() as Record<string | number, unknown>;
+      const edit = (key: string | number, change: (value: unknown) => unknown) => {
+        if (closed || key === 'props') return;
+        const previous = read()[key];
+        const nextValue = change(previous);
+        if (Object.is(previous, nextValue)) return;
+        patch({ [key]: nextValue });
+      };
       let task: ReturnType<typeof ownedTask> | undefined;
       const capability: ComponentOwner<object> = {
         read,
         patch,
+        edit: edit as ComponentOwner<object>['edit'],
         run: (key, effect, policy) => work().run(key, effect, policy),
         task: ((key: RunKey, effect: Effect.Effect<unknown, unknown, never>, policy: RunPolicy) =>
           (task ??= ownedTask(work().run as RunWithDiscard, read, patch, () => work().disposed))(
@@ -331,11 +352,25 @@ export function viewWindow(host: ControllerHost | Element): NonNullable<Document
 /**
  * A controller created from the view's props and released with the view. Use it when a view
  * needs a controller object (`modelOwner`, queries, subscriptions) rather than named messages.
- * The controller is a plain object of the same shape as one passed to `mount`; its functions
- * reach the view as `model.actions`, so the model stays plain data. `identity` recreates the
- * controller when the entity changes.
+ * Its non-lifecycle properties reach the view as `model.actions`, so the model stays plain data
+ * (and should not also declare an `actions` field when the controller returns actions).
+ * `modelOwner` calls inside `controller` inherit the mount's services and error reporter.
+ * `identity` recreates the controller when the entity changes.
  */
-export function controllerView<Props, Model extends object, Controller extends object>(
+type ControllerModelConflict<Model, Controller> = [keyof ControllerActions<Controller>] extends [
+  never,
+]
+  ? unknown
+  : 'actions' extends keyof Model
+    ? {
+        readonly source: 'Rename the model field actions: controllerView reserves model.actions for the controller methods it returns';
+      }
+    : unknown;
+export function controllerView<
+  Props = Record<string, never>,
+  Model extends object = object,
+  Controller extends object = object,
+>(
   definition: Identity<Props> & {
     readonly init?: never;
     readonly update?: never;
@@ -343,8 +378,9 @@ export function controllerView<Props, Model extends object, Controller extends o
       props: Props,
       host: ControllerHost,
     ) => Controller &
-      ViewController<Props, Model> & {
-        readonly actions?: 'Return actions directly: { source, save, dispose }; they reach the view as model.actions';
+      ViewController<Props, Model> &
+      ControllerModelConflict<Model, Controller> & {
+        readonly actions?: 'Return actions directly: { source, save, lifetime }; they reach the view as model.actions';
       };
   },
   view: View<RenderedModel<Model, ControllerActions<NoInfer<Controller>>>, never>,
@@ -353,8 +389,10 @@ export function controllerView<Props, Model extends object, Controller extends o
   const controllers = new WeakMap<Program<Rendered, never>, ViewController<Props, Model>>();
   return programView<Props, Rendered, never>({
     ...(definition.identity ? { identity: definition.identity } : {}),
-    create(props, _runtime, _report, host) {
-      const controller = definition.controller(props, host);
+    create(props, runtime, report, host) {
+      const controller = withOwnerDefaults(runtime, report, () =>
+        definition.controller(props, host),
+      );
       const lifetime = controller.lifetime;
       const rendered = controllerSource(
         controller as unknown as { readonly source: Source<object> },
@@ -472,7 +510,7 @@ function identify<Props>(
     let active: View<Props, never> | undefined;
     const update = () => {
       const next = identity(scope.value as Props);
-      if (!active || !Object.is(current, next)) {
+      if (!active || !equalIdentity(current, next)) {
         current = next;
         active = compiled(definition.build);
       }

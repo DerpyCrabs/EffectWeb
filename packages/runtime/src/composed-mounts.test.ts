@@ -121,7 +121,7 @@ it('reconciles a replacement published during setup and preserves unrelated bind
   });
   const lifetime = prepareMount(document.createElement('div'), composeMounts([stable, first]));
   lifetime.start();
-  expect(events).toEqual(['first', 'stable:1', 'first:close', 'second']);
+  expect(events).toEqual(['first', 'first:close', 'second']);
   await Effect.runPromise(lifetime.close());
   expect(events.slice(-2)).toEqual(['second:close', 'stable:close']);
 });

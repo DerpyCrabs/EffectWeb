@@ -153,6 +153,25 @@ export function ownerController<Model extends { props: unknown }, R>(owner: Mode
 }
 
 type Options = { onDefect?: ReportError };
+type OwnerDefaults = {
+  readonly runtime?: OwnerRuntime<never> | undefined;
+  readonly onDefect?: ReportError | undefined;
+};
+let activeOwnerDefaults: OwnerDefaults | undefined;
+/** Internal: supply mount runtime/error reporting to `modelOwner` calls inside `controllerView`. */
+export function withOwnerDefaults<A>(
+  runtime: OwnerRuntime<never> | undefined,
+  onDefect: ReportError | undefined,
+  work: () => A,
+): A {
+  const previous = activeOwnerDefaults;
+  activeOwnerDefaults = { runtime, onDefect };
+  try {
+    return work();
+  } finally {
+    activeOwnerDefaults = previous;
+  }
+}
 /**
  * A feature store with owned work. `context` supplies the services its runs require. Inside an
  * Effect, scope it with `Effect.acquireRelease(Effect.sync(() => modelOwner(…)), (o) => o.close())`.
@@ -170,10 +189,16 @@ export function modelOwner<Model extends object, R>(
   options: Options & { context?: Context.Context<R> } = {},
 ): ModelOwner<ModelFields<Model>, R> {
   const { context, ...rest } = options;
-  return createModelOwner<ModelFields<Model>, R>(
-    initial as ModelFields<Model>,
-    context ? { ...rest, runtime: contextRunner(context) } : rest,
-  );
+  const inherited = activeOwnerDefaults;
+  const onDefect = rest.onDefect ?? inherited?.onDefect;
+  const runtime = context
+    ? contextRunner(context)
+    : (inherited?.runtime as OwnerRuntime<R> | undefined);
+  return createModelOwner<ModelFields<Model>, R>(initial as ModelFields<Model>, {
+    ...rest,
+    ...(onDefect ? { onDefect } : {}),
+    ...(runtime ? { runtime } : {}),
+  });
 }
 
 /** What an owner needs to run its work: owner commands are always `action`s. */

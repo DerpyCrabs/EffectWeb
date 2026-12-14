@@ -12,6 +12,7 @@ export {
   domBinding,
   domMount,
   type DomMount,
+  type DomMountInput,
   type DomLifetime,
   type DomMeasurement,
   type PortalProps,

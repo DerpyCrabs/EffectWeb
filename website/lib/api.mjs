@@ -147,6 +147,7 @@ export const referencePages = [
           'composeMounts',
           'Portal',
           'DomMount',
+          'DomMountInput',
           'DomLifetime',
           'DomMeasurement',
           'PortalProps',

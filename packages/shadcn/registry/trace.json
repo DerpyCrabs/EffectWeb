@@ -4,7 +4,7 @@
   "type": "registry:ui",
   "title": "Trace",
   "dependencies": [
-    "@effectweb/lucide@0.20.0"
+    "@effectweb/lucide@0.21.0"
   ],
   "registryDependencies": [
     "@effectweb/collapsible",

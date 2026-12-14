@@ -12,9 +12,9 @@ export type RenderedModel<Model, Actions> = [keyof Actions] extends [never]
   ? Model
   : Model & { readonly actions: Actions };
 /**
- * The model a view renders for a controller (or controller factory), in `controllerView` or
- * `mount`: its source model plus everything else it returns, besides its lifecycle members,
- * as `actions`. Use it to type views declared apart from the controller.
+ * The model a view renders for a controller (or controller factory) in `controllerView`: its
+ * source model plus everything else it returns, besides its lifecycle members, as `actions`.
+ * Use it to type views declared apart from the controller.
  */
 export type ControllerModel<C> = (
   C extends (...args: never[]) => infer R ? R : C

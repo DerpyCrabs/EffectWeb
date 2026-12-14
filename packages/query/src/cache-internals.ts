@@ -11,6 +11,7 @@ export interface QueryEntry<A, E> {
 
 export interface CacheInternals<R> {
   readonly disposed: () => boolean;
+  readonly report: (cause: unknown) => void;
   refresh(entry: QueryEntry<unknown, unknown>): void;
   revision<Args, A, E>(
     definition: Query<Args, A, E, R | Scope.Scope>,

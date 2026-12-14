@@ -9,6 +9,7 @@ import {
   type QueryArgs,
   type QueryGroup,
 } from './query.js';
+import type { DisposableOwner } from 'effectweb';
 import type { QueryCache } from './cache.js';
 import { cacheInternals } from './cache-internals.js';
 import { queryResource, type QueryResource } from './observe.js';
@@ -231,16 +232,35 @@ export const fetchPreviousPage = <Args, A, Param, E, R>(
 
 /** Cache-owned results, observer-owned subscriptions. Operations return typed Effects for task composition. */
 export function infiniteResource<Args, A, Param, E, R>(
+  owner: DisposableOwner,
   cache: QueryCache<R>,
   definition: InfiniteQuery<Args, A, Param, E, NoInfer<R> | Scope.Scope>,
+): InfiniteResource<Args, A, Param, E>;
+export function infiniteResource<Args, A, Param, E, R>(
+  cache: QueryCache<R>,
+  definition: InfiniteQuery<Args, A, Param, E, NoInfer<R> | Scope.Scope>,
+): InfiniteResource<Args, A, Param, E>;
+export function infiniteResource<Args, A, Param, E, R>(
+  first: DisposableOwner | QueryCache<R>,
+  second: QueryCache<R> | InfiniteQuery<Args, A, Param, E, NoInfer<R> | Scope.Scope>,
+  third?: InfiniteQuery<Args, A, Param, E, NoInfer<R> | Scope.Scope>,
 ): InfiniteResource<Args, A, Param, E> {
+  const owner = third ? (first as DisposableOwner) : undefined;
+  const cache = (third ? second : first) as QueryCache<R>;
+  const definition = (third ?? second) as InfiniteQuery<
+    Args,
+    A,
+    Param,
+    E,
+    NoInfer<R> | Scope.Scope
+  >;
   const resource = queryResource({ cache }, definition.query);
   let selected: Args | undefined;
   let disposed = false;
   const stopReset = cacheInternals(cache).onGeneration(() => {
     selected = undefined;
   });
-  return {
+  const handle: InfiniteResource<Args, A, Param, E> = {
     read: resource.read,
     subscribe: resource.subscribe,
     select(...selection) {
@@ -284,4 +304,5 @@ export function infiniteResource<Args, A, Param, E, R>(
       resource.dispose();
     },
   };
+  return owner ? owner.own(handle) : handle;
 }

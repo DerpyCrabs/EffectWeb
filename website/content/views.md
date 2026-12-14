@@ -38,7 +38,7 @@ JSX is a normal value. You can store it in a variable, pass it as any prop (`foo
 Attributes use their HTML names: `class`, `for`, `tabindex`.
 
 - `class` is a string. `classList={{ active: props.active }}` toggles individual classes and can be used together with `class`.
-- `style` is a string or an object. Object keys are camelCase (`marginTop`) or custom properties (`'--gap'`). Numbers get `px`, except unitless properties such as `opacity`, `zIndex` and `lineHeight`.
+- `style` is a string or an object typed with `JSX.CSSProperties`. Object keys are standard camelCase or kebab-case CSS properties (`marginTop`), vendor prefixes, or custom properties (`'--gap'`), so typos are caught by TypeScript. Numbers get `px`, except unitless properties such as `opacity`, `zIndex` and `lineHeight`.
 - Boolean attributes such as `disabled={props.busy}` are added or removed. `aria-*` and `data-*` attributes are written as `"true"` or `"false"`.
 - `key`, `ref` and `innerHTML` are not supported. Use [`list`](/docs/lists/) for keys and [`domMount`](/docs/dom/) for element access.
 
@@ -117,13 +117,13 @@ The renderer compares what each view receives with what it received last time, u
 
 - its model, or one of its JSX props, is a different value;
 - for a row in a [`list`](/docs/lists/), the row’s item changed, an outer value it reads changed, or its index changed and the callback reads that index;
-- for `observe(source, …)`, the source published a new value.
+- for `observe(source, …)`, the source published a new value; with an inline selector `observe(source, select, render, equals?)`, the selected value changed.
 
 This has two consequences.
 
 **Unchanged data is skipped.** If a controller publishes `{ ...model, draft }`, `model.rows` is still the same array, so a `<RowList rows={model.rows} />` child does not run. Rebuilding the array makes `RowList` run and reconcile its list, though rows with unchanged items and dependencies can still be skipped.
 
-**Analyzable inline callbacks and literals can also be skipped.** `onSelect={() => select(row.id)}` creates a new function each time the parent runs, and the compiler can record the values it reads (`select`, `row.id`) to compare them instead. The same applies to an object or array literal written as a prop, such as `options={{ readOnly: locked }}` or `items={[first, second]}`: the child keeps the previous literal while the values it reads are unchanged. Callbacks and literals the compiler cannot analyze are compared by identity. JSX passed as a prop is still a new value on every render unless it is entirely literal.
+**Analyzable inline callbacks, literals and JSX props can also be skipped.** `onSelect={() => select(row.id)}` creates a new function each time the parent runs, and the compiler can record the values it reads (`select`, `row.id`) to compare them instead. The same applies to an object or array literal written as a prop, such as `options={{ readOnly: locked }}` or `items={[first, second]}`, and to JSX passed as `children` or another prop: wrapper views such as `<Card title="Profile"><p>{name}</p></Card>` skip re-rendering when their prop and child values are unchanged. Callbacks and literals the compiler cannot analyze are compared by identity.
 
 Nothing else triggers a render. Changing an object in place, or a variable outside the model, does not update the screen.
 

@@ -1,14 +1,17 @@
 import { ownerDocument, isElement, isFocusable } from './dom-document.js';
 import {
   profiling,
+  profilingActive,
   profileCall,
   profileFunction,
   profileSetInput,
   profileCause,
 } from './profile.js';
 export { profileFunction };
+import type * as Context from 'effect/Context';
 import * as Effect from 'effect/Effect';
 import * as Exit from 'effect/Exit';
+import { uiRuntime } from './runtime.js';
 
 import { keyed, identitiesOf } from './collection.js';
 import { runAll, reportError, reportSafely, type ReportError } from './errors.js';
@@ -25,7 +28,7 @@ export interface BindingSource {
 import type { Rows } from './index.js';
 import type { Identity } from './collection.js';
 import { jsxComponent, type JSX } from './jsx.js';
-import type { DomMount } from './mount.js';
+import type { DomMount, DomMountInput } from './mount.js';
 import { Settlement } from './settlement.js';
 const attachMountKey = Symbol.for('effectweb/attachMount');
 type AttachMount = <T extends Element>(
@@ -36,8 +39,8 @@ type AttachMount = <T extends Element>(
     readonly cleanups: Cleanup[];
   },
   element: T,
-  initial: DomMount<T>,
-) => (mount: DomMount<T> | undefined) => void;
+  initial: Exclude<DomMountInput<T>, undefined>,
+) => (mount: DomMountInput<T>) => void;
 import type { Send } from './program.js';
 import type { Source } from './source.js';
 import { isSource, mountSource } from './controller.js';
@@ -411,7 +414,7 @@ export function view<M, E = never>(render: (model: M, send: Send<E>) => JSX.Elem
       new SlotPlacement(
         (content ??= {
           mount: (parent, before, value, report, settlement) =>
-            profiling
+            profiling && profilingActive()
               ? new ViewContent(definition, parent, before, value as M, report, settlement)
               : new DirectViewContent(render, parent, before, value as M, report, settlement),
         }),
@@ -480,9 +483,52 @@ function sameCaptured(previous: unknown, next: unknown): boolean {
   return true;
 }
 
-/** Two plain objects with the same keys and identical values. */
-function sameFields(previous: unknown, next: unknown): boolean {
+function sameMarkupAttrs(a: MarkupAttributes, b: MarkupAttributes, depth: number): boolean {
+  if (Object.is(a, b)) return true;
+  if (!a || !b) return false;
+  let count = 0;
+  for (const key in b) {
+    if (!Object.hasOwn(a, key) || !sameValue(a[key], b[key], depth)) return false;
+    count++;
+  }
+  for (const _ in a) count--;
+  return count === 0;
+}
+function sameValue(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b) || sameCaptured(a, b)) return true;
+  if (depth >= 12 || a === null || b === null || typeof a !== 'object' || typeof b !== 'object')
+    return false;
+  if (a instanceof BlockPlacement && b instanceof BlockPlacement) {
+    if (a.site !== b.site || a.values.length !== b.values.length) return false;
+    for (let i = 0; i < a.values.length; i++)
+      if (!sameValue(a.values[i], b.values[i], depth + 1)) return false;
+    return true;
+  }
+  if (a instanceof MarkupPlacement && b instanceof MarkupPlacement) {
+    return (
+      a.definition === b.definition &&
+      a.arity === b.arity &&
+      sameMarkupAttrs(a.attrs, b.attrs, depth + 1) &&
+      sameValue(a.children, b.children, depth + 1)
+    );
+  }
+  if (a instanceof SlotPlacement && b instanceof SlotPlacement) {
+    return (
+      a.definition === b.definition &&
+      (sameValue(a.value, b.value, depth + 1) || sameFields(a.value, b.value, depth + 1))
+    );
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (!sameValue(a[i], b[i], depth + 1)) return false;
+    return true;
+  }
+  return false;
+}
+/** Two plain objects with the same keys and identical (or structurally equal compiled) values. */
+function sameFields(previous: unknown, next: unknown, depth = 0): boolean {
   if (
+    depth >= 12 ||
     previous === null ||
     next === null ||
     typeof previous !== 'object' ||
@@ -499,11 +545,7 @@ function sameFields(previous: unknown, next: unknown): boolean {
   const after = next as Record<string, unknown>;
   let count = 0;
   for (const key in after) {
-    if (
-      !Object.hasOwn(before, key) ||
-      (!Object.is(before[key], after[key]) && !sameCaptured(before[key], after[key]))
-    )
-      return false;
+    if (!Object.hasOwn(before, key) || !sameValue(before[key], after[key], depth + 1)) return false;
     count++;
   }
   for (const _ in before) count--;
@@ -1584,14 +1626,12 @@ class ElementMount implements MountedContent {
   }
 }
 
-// Compiler hint for a capture used only in strict comparisons with one row field.
+// Compiler hint for a capture used only in strict comparisons, record lookups, or Set.has with one row field.
 // A null field means the inline identity already reads that exact property.
 // false compares the item itself, including repeated values with distinct keys.
-type RowComparison = readonly [
-  capture: number,
-  field: string | null | false,
-  ...otherItems: number[],
-];
+type RowComparison =
+  | readonly [capture: number, field: string | null | false, ...otherItems: number[]]
+  | readonly [kind: 'record' | 'set', capture: number, field: string | null | false];
 type ListValue<A> = {
   readonly comparison: RowComparison | undefined;
   readonly rows: Rows<A> | readonly A[];
@@ -1666,29 +1706,36 @@ export function list<A>(
 
 type Observation = {
   source: Source<unknown>;
+  select?: ((value: unknown) => unknown) | undefined;
+  equals?: ((previous: unknown, next: unknown) => boolean) | undefined;
   render: (value: unknown) => JSX.Element;
   captures: readonly unknown[] | null;
 };
 const observationDefinition = contentDefinition<Observation>((scope, parent, before) => {
   let unsubscribe = () => {};
   let source = scope.value.source;
-  let value = source.model();
+  const project = (obs: Observation, raw: unknown) => (obs.select ? obs.select(raw) : raw);
+  let rawValue = source.model();
+  let value = project(scope.value, rawValue);
   let lastCaptures = scope.value.captures;
   let lastRender = scope.value.render;
+  let lastSelect = scope.value.select;
   let failed = false;
   const slot = new ContentSlot(parent, before, scope.report, scope.settlement);
   scope.cleanups.push(
     () => slot.dispose(),
     () => unsubscribe(),
   );
-  const apply = (nextValue: unknown, obs: Observation) => {
+  const apply = (nextRaw: unknown, nextValue: unknown, obs: Observation) => {
     if (scope.disposed) return;
     commitDepth++;
     try {
       slot.set(obs.render(nextValue));
+      rawValue = nextRaw;
       value = nextValue;
       lastCaptures = obs.captures;
       lastRender = obs.render;
+      lastSelect = obs.select;
       failed = false;
     } catch (error) {
       failed = true;
@@ -1698,18 +1745,27 @@ const observationDefinition = contentDefinition<Observation>((scope, parent, bef
     }
   };
   slot.set(lastRender(value));
-  const sync = (nextValue: unknown, forceSourceChange = false) => {
+  const sync = (nextRaw: unknown, forceSourceChange = false) => {
     const obs = scope.value;
-    if (
-      !failed &&
-      !forceSourceChange &&
-      Object.is(value, nextValue) &&
-      (obs.captures && lastCaptures
+    const capturesSame =
+      obs.captures && lastCaptures
         ? equal(lastCaptures, obs.captures)
-        : Object.is(lastRender, obs.render))
-    )
+        : Object.is(lastRender, obs.render) && Object.is(lastSelect, obs.select);
+    if (!failed && !forceSourceChange && Object.is(rawValue, nextRaw) && capturesSame) return;
+    let nextValue: unknown;
+    try {
+      nextValue = project(obs, nextRaw);
+    } catch (error) {
+      failed = true;
+      reportSafely(scope.report, error);
       return;
-    apply(nextValue, obs);
+    }
+    const eq = obs.equals ?? Object.is;
+    if (!failed && !forceSourceChange && eq(value, nextValue) && capturesSame) {
+      rawValue = nextRaw;
+      return;
+    }
+    apply(nextRaw, nextValue, obs);
   };
   const connect = (changedSource: boolean) => {
     if (scope.disposed) return;
@@ -1729,7 +1785,7 @@ const observationDefinition = contentDefinition<Observation>((scope, parent, bef
     else {
       unsubscribe = release;
       const latest = current.model();
-      if (changedSource || !Object.is(latest, value)) sync(latest, changedSource);
+      if (changedSource || !Object.is(latest, rawValue)) sync(latest, changedSource);
     }
   };
   connect(false);
@@ -1744,14 +1800,37 @@ const observationDefinition = contentDefinition<Observation>((scope, parent, bef
   return slot;
 });
 
-/** Render a declared source in its own subscribed region. No dependencies are inferred. */
+/** Render a declared source (or an inline projection of it) in its own subscribed region. */
 export function observe<A>(source: Source<A>, render: (value: A) => JSX.Element): JSX.Element;
-export function observe<A>(
+export function observe<A, B>(
   source: Source<A>,
-  render: (value: A) => JSX.Element,
-  captures: readonly unknown[] | null = null,
+  select: (value: A) => B,
+  render: (value: B) => JSX.Element,
+  equals?: (previous: B, next: B) => boolean,
+): JSX.Element;
+export function observe<A, B = A>(
+  source: Source<A>,
+  second: ((value: A) => JSX.Element) | ((value: A) => B),
+  third?: ((value: B) => JSX.Element) | readonly unknown[] | null,
+  fourth?: ((previous: B, next: B) => boolean) | readonly unknown[] | null,
+  fifth?: readonly unknown[] | null,
 ): JSX.Element {
-  return new SlotPlacement(observationDefinition, { source, render, captures });
+  if (typeof third === 'function') {
+    const equals = typeof fourth === 'function' ? fourth : undefined;
+    const captures = (equals ? fifth : (fourth as readonly unknown[] | null)) ?? null;
+    return new SlotPlacement(observationDefinition, {
+      source,
+      select: second as (value: unknown) => unknown,
+      equals: equals as ((previous: unknown, next: unknown) => boolean) | undefined,
+      render: third as (value: unknown) => JSX.Element,
+      captures,
+    });
+  }
+  return new SlotPlacement(observationDefinition, {
+    source,
+    render: second as (value: unknown) => JSX.Element,
+    captures: (third as readonly unknown[] | null | undefined) ?? null,
+  });
 }
 export interface PortalProps {
   readonly children?: JSX.Element;
@@ -1853,8 +1932,9 @@ function buildFragment(parent: Node): DocumentFragment {
   return fragment;
 }
 
-export interface MountOptions {
+export interface MountOptions<R = never> {
   readonly onError?: ReportError;
+  readonly context?: Context.Context<R>;
 }
 export interface Mounted {
   readonly dispose: () => void;
@@ -1862,37 +1942,40 @@ export interface Mounted {
   readonly close: () => Effect.Effect<void>;
 }
 /** A program or any source with a `send`: the view's messages go to it. */
-export function mount<M, E>(
+export function mount<M, E, R = never>(
   parent: Node,
   definition: View<M, E>,
   source: Source<M> & { readonly send: Send<E> },
-  options?: MountOptions,
+  options?: MountOptions<R>,
 ): Mounted;
-export function mount<M>(
+export function mount<M, R = never>(
   parent: Node,
   definition: View<M, never>,
   source: Source<M>,
-  options?: MountOptions,
+  options?: MountOptions<R>,
 ): Mounted;
 /** Fixed input, such as `{}` for a root that takes no props. */
-export function mount<M>(
+export function mount<M, R = never>(
   parent: Node,
   definition: View<M, never>,
   props: M,
-  options?: MountOptions,
+  options?: MountOptions<R>,
 ): Mounted;
-export function mount<M, E>(
+export function mount<M, E, R = never>(
   parent: Node,
   definition: View<M, E>,
   input: unknown,
-  options: MountOptions = {},
+  options: MountOptions<R> = {},
 ): Mounted {
+  const settlement = new Settlement(
+    options.context ? (uiRuntime(options.context) as never) : undefined,
+  );
   return mountViewWithSettlement(
     parent,
     definition,
     mountSource(input) as Source<M>,
     { ...options, send: mountSend<E>(input) },
-    new Settlement(),
+    settlement,
   );
 }
 /** The dispatcher of a source that accepts messages, such as a program. Internal. */
@@ -3156,22 +3239,75 @@ export interface Row<A> {
   update(item: A, index: number): void;
   dispose(): void;
 }
-// If only the selected value changed, the callback observes just a boolean.
+type ChangedComparison =
+  | {
+      readonly kind: 'eq';
+      readonly field: string | false | null;
+      readonly previous: unknown;
+      readonly next: unknown;
+    }
+  | { readonly kind: 'record'; readonly field: string | false | null; readonly keys: Set<string> }
+  | { readonly kind: 'set'; readonly field: string | false | null; readonly keys: Set<unknown> };
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object') return false;
+  const proto: unknown = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+// If only the selected value, per-row record, or Set changed, update only affected rows.
 function changedComparison(
   hint: RowComparison | undefined,
   before: readonly unknown[],
   after: readonly unknown[],
-) {
+): ChangedComparison | undefined {
   if (!hint || before.length !== after.length) return;
-  const [first, field] = hint;
+  if (hint[0] === 'record' || hint[0] === 'set') {
+    const [kind, target, field] = hint;
+    let slot = -1;
+    for (let i = 0; i < after.length; i++) {
+      if (Object.is(before[i], after[i])) continue;
+      if (slot !== -1 || i !== target) return;
+      slot = i;
+    }
+    if (slot === -1) return;
+    const prev = before[slot];
+    const next = after[slot];
+    if (kind === 'record') {
+      if (
+        (prev !== undefined && prev !== null && !isPlainRecord(prev)) ||
+        (next !== undefined && next !== null && !isPlainRecord(next))
+      )
+        return;
+      const p = (prev ?? undefined) as Record<string, unknown> | undefined;
+      const n = (next ?? undefined) as Record<string, unknown> | undefined;
+      const keys = new Set<string>();
+      if (p)
+        for (const key in p)
+          if (Object.hasOwn(p, key) && (!n || !Object.hasOwn(n, key) || !Object.is(p[key], n[key])))
+            keys.add(key);
+      if (n)
+        for (const key in n)
+          if (Object.hasOwn(n, key) && (!p || !Object.hasOwn(p, key) || !Object.is(p[key], n[key])))
+            keys.add(key);
+      return { kind: 'record', field, keys };
+    }
+    if (!(prev instanceof Set) || !(next instanceof Set)) return;
+    const keys = new Set<unknown>();
+    for (const item of prev) if (!next.has(item)) keys.add(item);
+    for (const item of next) if (!prev.has(item)) keys.add(item);
+    return { kind: 'set', field, keys };
+  }
+  const eqHint = hint as readonly [number, string | null | false, ...number[]];
+  const [first, field] = eqHint;
   let slot = -1;
   for (let i = 0; i < after.length; i++) {
     if (Object.is(before[i], after[i])) continue;
-    if (slot !== -1 || (i !== first && !hint.includes(i, 2))) return;
+    if (slot !== -1 || (i !== first && !eqHint.includes(i, 2))) return;
     slot = i;
   }
   if (slot === -1) return;
-  return { field, previous: before[slot], next: after[slot] };
+  return { kind: 'eq', field, previous: before[slot], next: after[slot] };
 }
 
 const opaqueField = Symbol('opaque row field');
@@ -3190,15 +3326,14 @@ function rowField(item: unknown, field: string | false): unknown {
   }
 }
 
-function comparisonChanged(value: unknown, change: { previous: unknown; next: unknown }) {
-  return value === opaqueField || (value === change.previous) !== (value === change.next);
+function comparisonChanged(value: unknown, change: ChangedComparison) {
+  if (value === opaqueField) return true;
+  if (change.kind === 'eq') return (value === change.previous) !== (value === change.next);
+  if (change.kind === 'record') return change.keys.has(String(value));
+  return change.keys.has(value);
 }
 
-function outerAffectsRow(
-  change: ReturnType<typeof changedComparison>,
-  item: unknown,
-  identity: unknown,
-) {
+function outerAffectsRow(change: ChangedComparison | undefined, item: unknown, identity: unknown) {
   return (
     !change ||
     comparisonChanged(change.field === null ? identity : rowField(item, change.field), change)
@@ -3270,11 +3405,31 @@ export function keyedRows<M, E, A>(
           next.identity === previousList.identity))
     ) {
       if (changed && (changed.field === null || identityField === changed.field)) {
-        const previous = rows.get(changed.previous as Identity);
-        const current = rows.get(changed.next as Identity);
-        if (previous !== current) {
-          if (previous) previous.update(previous.item, previous.index);
-          if (current && !scope.disposed) current.update(current.item, current.index);
+        if (changed.kind === 'eq') {
+          const previous = rows.get(changed.previous as Identity);
+          const current = rows.get(changed.next as Identity);
+          if (previous !== current) {
+            if (previous) previous.update(previous.item, previous.index);
+            if (current && !scope.disposed) current.update(current.item, current.index);
+          }
+        } else if (changed.kind === 'record') {
+          for (const key of changed.keys) {
+            const row =
+              rows.get(key) ??
+              (key !== '' && Number.isFinite(Number(key)) ? rows.get(Number(key)) : undefined);
+            if (row) {
+              row.update(row.item, row.index);
+              if (scope.disposed) return;
+            }
+          }
+        } else {
+          for (const key of changed.keys) {
+            const row = rows.get(key as Identity);
+            if (row) {
+              row.update(row.item, row.index);
+              if (scope.disposed) return;
+            }
+          }
         }
       } else if (outerChanged) {
         let matchesKeys = true;
@@ -3587,18 +3742,30 @@ export function viewRegion<M, E>(
     });
 }
 
+function attachCreator<T extends Element>(value: DomMountInput<T>): AttachMount | undefined {
+  if (!value) return undefined;
+  if (Array.isArray(value)) {
+    const items = value as readonly DomMountInput<T>[];
+    for (let i = 0; i < items.length; i++) {
+      const found = attachCreator(items[i]);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  return (value as { readonly [attachMountKey]?: AttachMount })[attachMountKey];
+}
 export function attach<M, E, T extends Element>(
   scope: Scope<M, E>,
   element: T,
   dependencies: Dependencies,
-  read: () => DomMount<NoInfer<T>> | undefined,
+  read: () => DomMountInput<NoInfer<T>>,
 ) {
-  let update: ((mount: DomMount<T> | undefined) => void) | undefined;
+  let update: ((mount: DomMountInput<T>) => void) | undefined;
   scope.watch(dependencies, () => {
     const mount = read();
     if (update) update(mount);
     else if (mount) {
-      const create = (mount as { readonly [attachMountKey]?: AttachMount })[attachMountKey];
+      const create = attachCreator(mount);
       if (create) update = create(scope, element, mount);
     }
   });

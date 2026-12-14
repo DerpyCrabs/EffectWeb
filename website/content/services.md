@@ -27,7 +27,7 @@ Both take the same third argument: a source such as `owner.source` or a program,
 
 Effects in tasks and queries often need services, such as an API client. Services are an Effect `Context`: build one with `Context.make(Api, api)`, or capture the current one inside an Effect with `yield* Effect.context<Api>()`.
 
-Pass the context to whatever runs Effects that need those services: `modelOwner(initial, { context })`, `program({ context, … })`, the `context` option of a component with `update`, or `queryCache(context)`. Do not pass services through props or query arguments.
+Pass the context to whatever runs Effects that need those services: `mount(parent, App, input, { context })`, `modelOwner(initial, { context })`, `program({ context, … })`, the `context` option of `component`, or `queryCache(context)`. Do not pass services through props or query arguments.
 
 Effects started by views, such as one returned from a click handler, run with the services `makeMount` was called with, but their type cannot require a service. Provide it where the Effect is built (`Effect.provideContext`), or call a controller method instead.
 
@@ -45,7 +45,7 @@ export const SafeProfile = errorBoundary(Profile, {
 });
 ```
 
-Request failures are not rendering errors. Show them with [`resourceError`](/docs/queries/#show-the-result).
+Request failures are not rendering errors. Show them with [`resourceError`](/docs/queries/#show-the-result), which extracts `.message` or `._tag` from plain tagged error objects as well as `Error` instances and strings. Pass `reset: (props) => …` (primitives or tuples) to recover an `errorBoundary` when props change.
 
 Other errors go to the `onError` option of `mount` or `makeMount`. Without it they are only logged to the console. An error during the first render is thrown from `mount` itself. In development, error messages include the binding and source location that failed, such as `in {model.rows} (App.tsx:7:12)`.
 
