@@ -307,6 +307,7 @@ pub fn compile_source(source: &str, filename: &str, options: &str) -> Result<Str
             .build(&program);
         // Inner JSX is lowered around these insertions, so they are recorded first.
         let (edits, sites) = list_captures::insertions(
+            source,
             &program,
             &semantic.semantic,
             import_source,
@@ -422,12 +423,9 @@ mod tests {
         let code = compiled(
             "import {view} from 'effectweb';\nexport const Row = view(m => <tr class={m.c}><td>{m.id}</td><td><a onClick={m.pick}>{m.label}</a></td></tr>);",
         );
-        assert!(code.contains(r#"["tr",0,[["td",null,[1]],"#), "{code}");
+        assert!(code.contains(r#"["tr",null,[["td",null,[1]],"#), "{code}");
         assert!(code.contains(".block("), "{code}");
-        assert!(
-            code.contains(r#"({"class":m.c},m.id,{"onClick":m.pick},m.label)"#),
-            "{code}"
-        );
+        assert!(code.contains(r#"(m.c,m.id,m.pick,m.label)"#), "{code}");
     }
 
     #[test]

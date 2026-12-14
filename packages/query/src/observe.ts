@@ -65,11 +65,17 @@ export function queryResource<Args, A, E, R>(
         if (result === published) continue;
         published = result;
         const selected = revision;
-        // A callback may select, reset, refresh or dispose. Finish only the current publication.
-        // oxlint-disable-next-line unicorn/no-useless-spread -- Iterate a snapshot because listeners can add or remove subscriptions.
-        for (const listener of [...listeners]) {
-          if (disposed || selected !== revision || result !== read()) break;
-          if (listeners.has(listener)) call(() => listener(result));
+        if (listeners.size === 1) {
+          const listener = listeners.values().next().value!;
+          if (!disposed && selected === revision && result === read() && listeners.has(listener))
+            call(() => listener(result));
+        } else if (listeners.size > 1) {
+          // A callback may select, reset, refresh or dispose. Finish only the current publication.
+          // oxlint-disable-next-line unicorn/no-useless-spread -- Iterate a snapshot because listeners can add or remove subscriptions.
+          for (const listener of [...listeners]) {
+            if (disposed || selected !== revision || result !== read()) break;
+            if (listeners.has(listener)) call(() => listener(result));
+          }
         }
       }
     } finally {
@@ -244,6 +250,7 @@ export function querySource<Args, A, E, R>(
   const entries = byKey;
   let resource: QueryResource<Args, A, E> | undefined;
   let observers = 0;
+  let releaseQueued = false;
   const acquire = () => {
     if (!resource) {
       resource = queryResource({ cache }, definition);
@@ -253,14 +260,18 @@ export function querySource<Args, A, E, R>(
   };
   // An unused source, a read without an observer, or the last observer leaving releases after the current turn,
   // so the subscription that normally follows a first read keeps the same resource.
-  const releaseIfUnobserved = () =>
+  const releaseIfUnobserved = () => {
+    if (releaseQueued) return;
+    releaseQueued = true;
     queueMicrotask(() => {
+      releaseQueued = false;
       if (observers) return;
       resource?.dispose();
       resource = undefined;
       if (entries.get(key) === source) entries.delete(key);
       if (entries.size === 0 && byQuery.get(definition) === entries) byQuery.delete(definition);
     });
+  };
   const source: Source<AsyncResult.AsyncResult<A, E>> = {
     model: () => {
       const read = acquire().read();

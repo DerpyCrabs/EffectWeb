@@ -353,16 +353,16 @@ it('records the static shape of nested intrinsic elements for the renderer to cl
 export const Row = view(m => <tr class={m.c}><td class="id">{m.id}</td><td><a onClick={m.pick}>{m.label}</a></td><td><input value={m.v} /></td></tr>);
 export const Wrapper = view(m => <section {...m.attrs}><Child /><p>{...m.parts}</p></section>);`;
   const code = compileSource(source, 'shape.tsx').code.replace(/\s+/gu, '');
-  // Dynamic attributes are 0, baked literal attributes are the hoisted object, dynamic children are 1.
-  expect(code).toMatch(/=\["tr",0,\[\["td",_ew_a\d+,\[1\]\],_ew_k\d+,_ew_k\d+\]\];/u);
+  // Direct dynamic attributes are recorded by name, baked literal attributes are the hoisted object, dynamic children are 1.
+  expect(code).toMatch(
+    /=\["tr",null,\[\["td",_ew_a\d+,\[1\]\],_ew_k\d+,_ew_k\d+\],\["class"\]\];/u,
+  );
   // A literal value attribute is a control binding, so the input's attributes stay dynamic.
-  expect(code).toMatch(/=\["td",null,\[\["input",0,\[\]\]\]\];/u);
-  expect(code).toMatch(/=\["td",null,\[\["a",0,\[1\]\]\]\];/u);
+  expect(code).toMatch(/=\["td",null,\[\["input",null,\[\],\["value"\]\]\]\];/u);
+  expect(code).toMatch(/=\["td",null,\[\["a",null,\[1\],\["onClick"\]\]\]\];/u);
   // The row is one call carrying only its dynamic values, in source order.
   expect(code).toMatch(/=\/\*@__PURE__\*\/_ew_dom\.block\(_ew_k\d+\);/u);
-  expect(code).toMatch(
-    /view\(\(m\)=>_ew_jsx\d+\(\{"class":m\.c\},m\.id,\{"onClick":m\.pick\},m\.label,\{"value":m\.v\}\)\)/u,
-  );
+  expect(code).toMatch(/view\(\(m\)=>_ew_jsx\d+\(m\.c,m\.id,m\.pick,m\.label,m\.v\)\)/u);
   // Spread attributes may supply children; components and spread children are dynamic positions.
   expect(code).toMatch(/=\["section",0,\[1,\["p",null,\[1\]\]\]\];/u);
 });
@@ -397,7 +397,8 @@ export const Rows = view((model, send) => {
   expect(code).toContain(
     ',[_ew_c0,selected,send,model?.labels?.short,model?.rows,total],false,[1,"id"])',
   );
-  expect(code).toContain('(row)=>row.id,(row)=>_ew_jsx');
+  expect(code).toContain('const_ew_i0=(row)=>row.id;');
+  expect(code).toContain('_ew_i0,(row)=>_ew_jsx');
   expect(code).toMatch(/row\.name\),\[_ew_c1\],false\)/u);
   // A reassigned local and a callback declared elsewhere are left to identity comparison.
   expect(code).toMatch(/moving\)\),list/u);
@@ -769,4 +770,33 @@ it('marks only strict, independent comparisons with the entire row', () => {
     'n === m.active && f(m)',
   ])
     expect(code(expr)).toContain('],false)');
+});
+
+it('narrows optional member chains for list captures and row comparisons', () => {
+  const code = captured(
+    `view(m => list(m.rows, r => <li class={r.id === m.active?.id ? 'on' : ''}>{m.meta?.title}</li>))`,
+  );
+  expect(code).toContain('[_ew_c0,m?.active?.id,m?.meta?.title],false,[1,"id"])');
+});
+
+it('hoists pure inline list keys and leaves capturing or impure keys inline', () => {
+  const pure = captured(`view(m => list(m.rows, r => r.id, r => <li>{r.name}</li>))`);
+  expect(pure).toContain('const_ew_i0=(r)=>r.id;');
+  expect(pure).toContain('list(m.rows,_ew_i0,');
+  const impure = captured(`view(m => list(m.rows, r => m.prefix + r.id, r => <li>{r.name}</li>))`);
+  expect(impure).not.toContain('_ew_i0');
+});
+
+it('bakes static literal attributes alongside direct dynamic attributes and hoists static component props', () => {
+  const code = compileSource(
+    `import { view } from 'effectweb';
+     export const Card = view(m => <section class="card" tabIndex={0} data-id={m.id}><button type="button" disabled={m.busy} onClick={m.click}><Icon size={14} /></button></section>);`,
+    'card.tsx',
+  ).code.replace(/\s+/gu, '');
+  expect(code).toContain('{"class":"card","tabIndex":0}');
+  expect(code).toContain('{"type":"button"}');
+  expect(code).toContain('["disabled","onClick"]');
+  expect(code).toContain('["data-id"]');
+  expect(code).toMatch(/const_ew_p\d+=\{"size":14\};/u);
+  expect(code).toMatch(/Icon\(_ew_p\d+\)/u);
 });

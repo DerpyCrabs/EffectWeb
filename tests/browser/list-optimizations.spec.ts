@@ -86,11 +86,19 @@ test('selection skips unchanged list identities and unchanged class values while
     const buttons = [...host.querySelectorAll('button')];
     const get = Object.getOwnPropertyDescriptor(Element.prototype, 'getAttribute')!;
     const originalGet = get.value as typeof Element.prototype.getAttribute;
+    const classNameDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'className')!;
     let classReads = 0;
     Element.prototype.getAttribute = function (name) {
       if (name === 'class' && this.tagName === 'BUTTON') classReads++;
       return originalGet.call(this, name);
     };
+    Object.defineProperty(Element.prototype, 'className', {
+      ...classNameDesc,
+      get(this: Element): string {
+        if (this.tagName === 'BUTTON') classReads++;
+        return classNameDesc.get!.call(this) as string;
+      },
+    });
     try {
       const identities = fixture.counters.identities;
       fixture.send({ selected: 500 });
@@ -112,6 +120,7 @@ test('selection skips unchanged list identities and unchanged class values while
       return { selection, clicked, updated: fixture.model().clicked };
     } finally {
       Object.defineProperty(Element.prototype, 'getAttribute', get);
+      Object.defineProperty(Element.prototype, 'className', classNameDesc);
       fixture.dispose();
       host.remove();
     }

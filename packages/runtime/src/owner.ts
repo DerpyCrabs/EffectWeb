@@ -282,7 +282,21 @@ export function createModelOwner<Model extends object, R>(
     submitBatch([operation]);
   };
   const patch = (changes: Partial<Model>) => {
-    if (!disposed) submit({ type: 'Patch', changes: sending ? { ...changes } : changes });
+    if (disposed) return;
+    if (!sending) {
+      const next = patchSnapshot(accepted, changes);
+      if (next === accepted) return;
+      accepted = next;
+      sending = true;
+      try {
+        if (!source.publishModel(next)) source.send([{ type: 'Patch', changes, model: next }]);
+        if (!disposed) accepted = source.model();
+      } finally {
+        sending = false;
+      }
+      return;
+    }
+    submit({ type: 'Patch', changes: { ...changes } });
   };
   const submitBatch = (operations: Batch) => {
     let next = accepted;
@@ -405,11 +419,13 @@ export function createModelOwner<Model extends object, R>(
     read,
     patch,
     edit: (key, change) => {
-      if (!disposed) {
-        const changes: Partial<Model> = {};
-        changes[key] = change((read() as Model)[key] as Model[typeof key]) as Model[typeof key];
-        patch(changes);
-      }
+      if (disposed) return;
+      const previous = (read() as Model)[key] as Model[typeof key];
+      const nextValue = change(previous);
+      if (Object.is(previous, nextValue)) return;
+      const changes: Partial<Model> = {};
+      changes[key] = nextValue;
+      patch(changes);
     },
     run,
     task: ((key: RunKey, effect: Effect.Effect<unknown, unknown, never>, policy: RunPolicy) =>

@@ -127,6 +127,16 @@ function createQueryCache<R>(
       reportSafely(reportError, error);
     }
   };
+  const notifyEntry = (entry: ResourceEntry) => {
+    const size = entry.listeners.size;
+    if (size === 0) return;
+    if (size === 1) {
+      call(entry.listeners.values().next().value!);
+      return;
+    }
+    // oxlint-disable-next-line unicorn/no-useless-spread -- Listeners can subscribe or release reentrantly.
+    for (const listener of [...entry.listeners]) call(listener);
+  };
   const batch = (work: () => void) => {
     depth++;
     try {
@@ -142,8 +152,7 @@ function createQueryCache<R>(
           // oxlint-disable-next-line unicorn/no-useless-spread -- Listeners can subscribe or release reentrantly.
           for (const entry of [...pending]) {
             pending.delete(entry);
-            // oxlint-disable-next-line unicorn/no-useless-spread -- Listeners can subscribe or release reentrantly.
-            for (const listener of [...entry.listeners]) call(listener);
+            notifyEntry(entry);
           }
           if (generationChanged) {
             generationChanged = false;
@@ -160,8 +169,7 @@ function createQueryCache<R>(
     entry.state = state;
     if (!entry.listeners.size) return;
     if (depth) pending.add(entry);
-    // oxlint-disable-next-line unicorn/no-useless-spread -- Listeners can subscribe or release reentrantly.
-    else for (const listener of [...entry.listeners]) call(listener);
+    else notifyEntry(entry);
   };
 
   const remember = (entry: ResourceEntry, value: unknown) => {
@@ -364,14 +372,12 @@ function createQueryCache<R>(
   const acquireQuery = <Args, A, E>(definition: Query<Args, A, E, R | Scope.Scope>, args: Args) => {
     const config = queryDefinition(definition);
     protectSnapshot(args);
+    const key = queryKey(definition, args);
     const entry = acquire(
-      queryKey(definition, args),
+      key,
       () => {
         const effect = Effect.suspend(() =>
-          config.load(
-            args as Args,
-            resources.get(queryKey(definition, args))?.value?.value as A | undefined,
-          ),
+          config.load(args as Args, resources.get(key)?.value?.value as A | undefined),
         );
         // Loaders get the cache's services and the scope of the load that owns them.
         return Effect.flatMap(Effect.scope, (scope) =>

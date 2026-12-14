@@ -25,64 +25,121 @@ export function identitiesOf<A>(
   );
 }
 
+const emptyIdentities: readonly Identity[] = [];
 /** Validate without retaining values. Positions are zero-based array indices. */
 function validateIdentities<A>(
   items: readonly A[],
   identity: (item: A, index: number) => Identity,
   previous?: readonly Identity[],
 ): readonly Identity[] {
+  const len = items.length;
+  if (len === 0) return emptyIdentities;
   // A matching prefix of previously unique keys is itself unique. Evaluate the key exactly
   // once per item, but build a duplicate index only when the sequence actually changes.
-  let seen: Map<Identity, number> | undefined;
+  if (len === 1 && !previous) return [identity(items[0]!, 0)];
+  let seen: Set<Identity> | undefined;
   let keys: Identity[] | undefined;
-  let index = 0;
-  for (const item of items) {
-    const key = identity(item, index);
+  for (let index = 0; index < len; index++) {
+    const key = identity(items[index]!, index);
     if (!seen && previous && index < previous.length && Object.is(previous[index], key)) {
-      index++;
       continue;
     }
     if (!seen || !keys) {
-      seen = new Map();
-      keys = previous?.slice(0, index) ?? [];
-      for (let i = 0; i < index; i++) seen.set(keys[i]!, i);
+      seen = new Set();
+      keys = previous ? previous.slice(0, index) : [];
+      for (let i = 0; i < index; i++) seen.add(keys[i]!);
     }
-    const duplicate = seen.get(key);
-    if (duplicate !== undefined)
+    if (seen.has(key)) {
+      const duplicate =
+        typeof key === 'number' && Number.isNaN(key)
+          ? keys.findIndex((existing) => typeof existing === 'number' && Number.isNaN(existing))
+          : keys.indexOf(key);
       throw new Error(
         `Duplicate collection identity ${JSON.stringify(key)} at indices ${duplicate} and ${index}. Identity must be unique within the collection; use a composite domain identity when IDs are only locally unique.`,
       );
-    seen.set(key, index++);
+    }
+    seen.add(key);
     keys.push(key);
   }
   if (keys) return keys;
-  return previous?.length === index ? previous : (previous?.slice(0, index) ?? []);
+  return previous?.length === len ? previous : (previous?.slice(0, len) ?? emptyIdentities);
+}
+
+class ValidatedRows<A> implements Rows<A> {
+  readonly length: number;
+  readonly validated = true as const;
+  constructor(
+    readonly items: readonly A[],
+    readonly identity: (item: A, index: number) => Identity,
+    private readonly wrap: (items: readonly A[]) => Rows<A>,
+  ) {
+    this.length = items.length;
+  }
+  filter(predicate: (item: A, index: number) => boolean): Rows<A> {
+    return this.wrap(this.items.filter(predicate));
+  }
+  slice(start?: number, end?: number): Rows<A> {
+    return this.wrap(this.items.slice(start, end));
+  }
+}
+
+class KeyedRows<A> implements Rows<A> {
+  readonly length: number;
+  constructor(
+    readonly items: readonly A[],
+    readonly identity: (item: A, index: number) => Identity,
+  ) {
+    this.length = items.length;
+  }
+  filter(predicate: (item: A, index: number) => boolean): Rows<A> {
+    return new KeyedRows(this.items.filter(predicate), this.identity);
+  }
+  slice(start?: number, end?: number): Rows<A> {
+    return new KeyedRows(this.items.slice(start, end), this.identity);
+  }
 }
 
 /** Cached, validated rows for one identity. Sharing lives in `collection` so lists do not pull it in. */
 function keyedRows<A>(identity: (item: A, index: number) => Identity) {
   const cache = new WeakMap<readonly A[], Rows<A>>();
   const validated = new WeakMap<readonly A[], readonly Identity[]>();
+  // Weakly retain the few most recent validated key sequences so editing items in an
+  // immutable list reuses the proven unique key sequence without rebuilding a Set.
+  const recent: WeakRef<readonly Identity[]>[] = [];
+  const matchRecent = (length: number): readonly Identity[] | undefined => {
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const candidate = recent[i]!.deref();
+      if (!candidate) {
+        recent.splice(i, 1);
+        continue;
+      }
+      if (candidate.length === length) return candidate;
+    }
+    return undefined;
+  };
+  const remember = (identities: readonly Identity[]) => {
+    if (!identities.length) return;
+    for (let i = recent.length - 1; i >= 0; i--) {
+      const candidate = recent[i]!.deref();
+      if (!candidate || candidate === identities) recent.splice(i, 1);
+    }
+    if (recent.length >= 4) recent.shift();
+    recent.push(new WeakRef(identities));
+  };
   const validate = (items: readonly A[]) => {
     let identities = validated.get(items);
     if (!identities) {
-      identities = validateIdentities(items, identity);
+      identities = validateIdentities(items, identity, matchRecent(items.length));
       validated.set(items, identities);
+      remember(identities);
     }
     return identities;
   };
   const from = (items: readonly A[]): Rows<A> => {
-    const identities = validate(items);
     const cached = cache.get(items);
     if (cached) return cached;
-    const rows: Rows<A> = {
-      items,
-      identity,
-      length: items.length,
-      validated: true,
-      filter: (predicate) => from(items.filter(predicate)),
-      slice: (start, end) => from(items.slice(start, end)),
-    };
+    const identities = validate(items);
+    const rows = new ValidatedRows(items, identity, from);
     rowIdentities.set(rows, identities);
     cache.set(items, rows);
     return rows;
@@ -118,7 +175,8 @@ function makeCollection<A>(identity: (item: A, index: number) => Identity) {
       let old = previous[index];
       if (index >= previous.length || !Object.is(previousKeys[index], key)) {
         if (!byIdentity) {
-          byIdentity = new Map(previous.map((value, i) => [previousKeys[i]!, value]));
+          byIdentity = new Map();
+          for (let i = 0; i < previous.length; i++) byIdentity.set(previousKeys[i]!, previous[i]!);
         }
         old = byIdentity.get(key);
       }
@@ -157,19 +215,38 @@ export function keyed<A>(
   items: readonly A[],
   identity: (item: A, index: number) => Identity,
 ): Rows<A> {
-  return {
-    items,
-    identity,
-    length: items.length,
-    filter: (predicate) => keyed(items.filter(predicate), identity),
-    slice: (start, end) => keyed(items.slice(start, end), identity),
-  };
+  return new KeyedRows(items, identity);
 }
 
-const positions = /* @__PURE__ */ keyedRows<unknown>((_item, index) => index);
+const positionIdentity = (_item: unknown, index: number): Identity => index;
+const positionalArrays: (readonly number[] | undefined)[] = [emptyIdentities as readonly number[]];
+function positionalIdentities(length: number): readonly Identity[] {
+  if (length <= 128) {
+    let cached = positionalArrays[length];
+    if (!cached) {
+      const next: number[] = [];
+      for (let i = 0; i < length; i++) next.push(i);
+      positionalArrays[length] = cached = next;
+    }
+    return cached;
+  }
+  const next: number[] = [];
+  for (let i = 0; i < length; i++) next.push(i);
+  return next;
+}
+const sequenceCache = new WeakMap<readonly unknown[], Rows<unknown>>();
+const wrapSequence = (items: readonly unknown[]): Rows<unknown> => {
+  let cached = sequenceCache.get(items);
+  if (!cached) {
+    cached = new ValidatedRows(items, positionIdentity, wrapSequence);
+    rowIdentities.set(cached, positionalIdentities(items.length));
+    sequenceCache.set(items, cached);
+  }
+  return cached;
+};
 /** Use positional identity for ordered values without stable entity IDs. */
 export function sequence<A>(items: readonly A[]): Rows<A> {
-  return positions(items) as Rows<A>;
+  return wrapSequence(items) as Rows<A>;
 }
 
 const empty: readonly never[] = [];

@@ -12,54 +12,125 @@ export type QueryKey =
   | readonly QueryKey[]
   | { readonly [key: string]: QueryKey };
 
+const encodedFrozen = new WeakMap<object, string>();
+
+function quoteKeyString(value: string): string {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code < 32 || code === 34 || code === 92 || (code >= 0xd800 && code <= 0xdfff))
+      return JSON.stringify(value);
+  }
+  return `"${value}"`;
+}
+
 /** Shared by cache lookup and resource reconciliation. Object property order is irrelevant. */
 export function encodeQueryKey(key: QueryKey): string {
-  const ancestors = new Set<object>();
-  const encode = (value: QueryKey): string => {
+  if (key === undefined) return 'u';
+  if (key === null) return 'n';
+  if (typeof key === 'string') return `s${quoteKeyString(key)}`;
+  if (typeof key === 'boolean') return key ? 'b1' : 'b0';
+  if (typeof key === 'number') {
+    if (!Number.isFinite(key)) throw new TypeError('Query keys require finite numbers.');
+    return Object.is(key, -0) ? 'd-0' : `d${key}`;
+  }
+  if (typeof key !== 'object') throw new TypeError('Unsupported query key value.');
+  const cached = encodedFrozen.get(key);
+  if (cached !== undefined) return cached;
+
+  let ancestors: Set<object> | undefined;
+  let allFrozen = true;
+
+  const encode = (value: QueryKey, parent: object | undefined): string => {
     if (value === undefined) return 'u';
     if (value === null) return 'n';
-    if (typeof value === 'string') return `s${JSON.stringify(value)}`;
+    if (typeof value === 'string') return `s${quoteKeyString(value)}`;
     if (typeof value === 'boolean') return value ? 'b1' : 'b0';
     if (typeof value === 'number') {
       if (!Number.isFinite(value)) throw new TypeError('Query keys require finite numbers.');
       return Object.is(value, -0) ? 'd-0' : `d${value}`;
     }
     if (typeof value !== 'object') throw new TypeError('Unsupported query key value.');
-    if (ancestors.has(value)) throw new TypeError('Query keys cannot contain cycles.');
+    const hit = encodedFrozen.get(value);
+    if (hit !== undefined) return hit;
+    if (value === parent || ancestors?.has(value))
+      throw new TypeError('Query keys cannot contain cycles.');
+    const isArr = Array.isArray(value);
     const prototype: unknown = Object.getPrototypeOf(value);
     if (
-      Array.isArray(value)
-        ? prototype !== Array.prototype
-        : prototype !== Object.prototype && prototype !== null
+      isArr ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null
     )
       throw new TypeError('Query keys require plain objects and arrays.');
-    ancestors.add(value);
-    try {
-      const descriptors = Object.getOwnPropertyDescriptors(value);
-      if (Reflect.ownKeys(value).some((key) => typeof key === 'symbol'))
-        throw new TypeError('Query keys cannot contain symbol properties.');
-      for (const [name, descriptor] of Object.entries(descriptors)) {
-        if (Array.isArray(value) && name === 'length') continue;
-        if (!descriptor.enumerable || !('value' in descriptor))
-          throw new TypeError('Query keys require enumerable data properties.');
+    if (Object.getOwnPropertySymbols(value).length > 0)
+      throw new TypeError('Query keys cannot contain symbol properties.');
+    const frozen = Object.isFrozen(value);
+    if (!frozen) allFrozen = false;
+    const prevAllFrozen = allFrozen;
+    if (frozen) allFrozen = true;
+    const useSet = parent !== undefined;
+    if (useSet) {
+      if (!ancestors) {
+        ancestors = new Set<object>();
+        ancestors.add(parent);
       }
-      if (Array.isArray(value)) {
-        if (
-          Object.keys(value).length !== value.length ||
-          Object.keys(value).some((key, index) => key !== String(index))
-        )
-          throw new TypeError('Query keys require dense arrays without extra properties.');
-        return `a[${value.map(encode).join(',')}]`;
-      }
-      return `o{${Object.keys(value)
-        .sort()
-        .map((key) => `${JSON.stringify(key)}:${encode(descriptors[key]!.value as QueryKey)}`)
-        .join(',')}}`;
-    } finally {
-      ancestors.delete(value);
+      ancestors.add(value);
     }
+    let result: string;
+    try {
+      const names = Object.getOwnPropertyNames(value);
+      if (isArr) {
+        const len = value.length;
+        if (names.length !== len + 1 || names[len] !== 'length') {
+          for (let i = 0; i < names.length; i++) {
+            const name = names[i]!;
+            if (name === 'length') continue;
+            const descriptor = Object.getOwnPropertyDescriptor(value, name)!;
+            if (!descriptor.enumerable || !('value' in descriptor))
+              throw new TypeError('Query keys require enumerable data properties.');
+          }
+          throw new TypeError('Query keys require dense arrays without extra properties.');
+        }
+        let out = 'a[';
+        for (let i = 0; i < len; i++) {
+          const name = names[i]!;
+          const descriptor = Object.getOwnPropertyDescriptor(value, name)!;
+          if (!descriptor.enumerable || !('value' in descriptor))
+            throw new TypeError('Query keys require enumerable data properties.');
+          if (name !== String(i))
+            throw new TypeError('Query keys require dense arrays without extra properties.');
+          if (i > 0) out += ',';
+          out += encode(descriptor.value as QueryKey, value);
+        }
+        result = `${out}]`;
+      } else {
+        const len = names.length;
+        if (len === 2) {
+          if (names[0]! > names[1]!) {
+            const tmp = names[0]!;
+            names[0] = names[1]!;
+            names[1] = tmp;
+          }
+        } else if (len > 2) {
+          names.sort();
+        }
+        let out = 'o{';
+        for (let i = 0; i < len; i++) {
+          const name = names[i]!;
+          const descriptor = Object.getOwnPropertyDescriptor(value, name)!;
+          if (!descriptor.enumerable || !('value' in descriptor))
+            throw new TypeError('Query keys require enumerable data properties.');
+          if (i > 0) out += ',';
+          out += `${quoteKeyString(name)}:${encode(descriptor.value as QueryKey, value)}`;
+        }
+        result = `${out}}`;
+      }
+    } finally {
+      if (useSet) ancestors!.delete(value);
+    }
+    if (frozen && allFrozen) encodedFrozen.set(value, result);
+    if (!prevAllFrozen) allFrozen = false;
+    return result;
   };
-  return encode(key);
+  return encode(key, undefined);
 }
 
 /** Data-only request arguments. Services belong in the Effect environment. */

@@ -129,20 +129,36 @@ impl Captures<'_> {
                 };
                 path
             }
+            Expression::ChainExpression(chain) => {
+                let ChainElement::StaticMemberExpression(member) = &chain.expression else {
+                    return false;
+                };
+                let Some(path) = Self::chain(member) else {
+                    return false;
+                };
+                path
+            }
             _ => return false,
         };
         self.record(id, members, Some(compared));
         true
     }
-    /// `a.b.c` as its base binding and member names, when every step is a static member.
+    /// `a.b.c` or `a?.b.c` as its base binding and member names, when every step is a static member.
     fn chain<'b, 'a>(
         member: &'b StaticMemberExpression<'a>,
     ) -> Option<(&'b IdentifierReference<'a>, Vec<String>)> {
         let mut members = vec![member.property.name.to_string()];
         let mut object = &member.object;
         loop {
-            match object {
+            match object.without_parentheses() {
                 Expression::StaticMemberExpression(inner) => {
+                    members.push(inner.property.name.to_string());
+                    object = &inner.object;
+                }
+                Expression::ChainExpression(chain) => {
+                    let ChainElement::StaticMemberExpression(inner) = &chain.expression else {
+                        return None;
+                    };
                     members.push(inner.property.name.to_string());
                     object = &inner.object;
                 }
@@ -262,6 +278,15 @@ impl<'a> Visit<'a> for Captures<'_> {
             Some((id, members)) => self.record(id, members, None),
             None => walk::walk_static_member_expression(self, member),
         }
+    }
+    fn visit_chain_expression(&mut self, chain: &ChainExpression<'a>) {
+        if let ChainElement::StaticMemberExpression(member) = &chain.expression
+            && let Some((id, members)) = Self::chain(member)
+        {
+            self.record(id, members, None);
+            return;
+        }
+        walk::walk_chain_expression(self, chain);
     }
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         // A zero-argument getter may read independent state through its closure.
@@ -397,6 +422,7 @@ impl<'a> Visit<'a> for NamedGetters<'_> {
 }
 
 struct Lists<'s, 'a> {
+    source: &'s str,
     semantic: &'s Semantic<'a>,
     observations: Vec<SymbolId>,
     named: HashMap<SymbolId, NamedGetter>,
@@ -406,9 +432,56 @@ struct Lists<'s, 'a> {
     insertions: Vec<(Span, String)>,
     /// Hoisted declarations identifying each function-prop site.
     sites: Vec<String>,
+    /// Hoisted pure inline key functions for 3-arg `list(rows, key, render)`.
+    key_hoists: Vec<String>,
     prefix: &'s str,
     runtime: &'s str,
 }
+/// Returns true when an inline `list(rows, key, render)` identity arrow is provably pure
+/// (depends only on its parameters via property reads, literals, template literals, `??`, or `String(...)`).
+fn pure_key_expr(expr: &Expression<'_>, scoping: &Scoping, params: &[SymbolId]) -> bool {
+    match expr.without_parentheses() {
+        Expression::Identifier(id) => id
+            .reference_id
+            .get()
+            .and_then(|r| scoping.get_reference(r).symbol_id())
+            .is_some_and(|sym| params.contains(&sym)),
+        Expression::StringLiteral(_)
+        | Expression::NumericLiteral(_)
+        | Expression::BooleanLiteral(_)
+        | Expression::NullLiteral(_) => true,
+        Expression::StaticMemberExpression(m) => pure_key_expr(&m.object, scoping, params),
+        Expression::ChainExpression(c) => match &c.expression {
+            ChainElement::StaticMemberExpression(m) => pure_key_expr(&m.object, scoping, params),
+            _ => false,
+        },
+        Expression::LogicalExpression(l) => {
+            pure_key_expr(&l.left, scoping, params) && pure_key_expr(&l.right, scoping, params)
+        }
+        Expression::BinaryExpression(b) => {
+            pure_key_expr(&b.left, scoping, params) && pure_key_expr(&b.right, scoping, params)
+        }
+        Expression::ConditionalExpression(c) => {
+            pure_key_expr(&c.test, scoping, params)
+                && pure_key_expr(&c.consequent, scoping, params)
+                && pure_key_expr(&c.alternate, scoping, params)
+        }
+        Expression::TemplateLiteral(t) => t
+            .expressions
+            .iter()
+            .all(|e| pure_key_expr(e, scoping, params)),
+        Expression::CallExpression(call) => {
+            matches!(&call.callee, Expression::Identifier(id) if id.name == "String"
+                && id.reference_id.get().and_then(|r| scoping.get_reference(r).symbol_id()).is_none())
+                && call.arguments.len() == 1
+                && call.arguments[0]
+                    .as_expression()
+                    .is_some_and(|arg| pure_key_expr(arg, scoping, params))
+        }
+        _ => false,
+    }
+}
+
 /// A direct inline key already supplies the value compared by the render callback.
 /// Do not assume a helper, default parameter or a different key has the same semantics.
 fn inline_key(call: &CallExpression<'_>, field: &str) -> bool {
@@ -456,6 +529,42 @@ impl<'a> Visit<'a> for Lists<'_, '_> {
             .any(|argument| matches!(argument, Argument::SpreadElement(_)))
         {
             return;
+        }
+        // Hoist pure inline key arrows of 3-arg `list(rows, key, render)` so unchanged row arrays
+        // retain key function identity and take the renderer's O(1) same-list fast path.
+        if listed
+            && call.arguments.len() == 3
+            && let Argument::ArrowFunctionExpression(key_fn) = &call.arguments[1]
+            && !key_fn.r#async
+            && key_fn.params.rest.is_none()
+            && !key_fn.params.items.is_empty()
+            && key_fn.params.items.len() <= 2
+            && key_fn.params.items.iter().all(|p| p.initializer.is_none())
+            && let Some(body) = key_fn.body.as_expression()
+        {
+            let mut param_syms = Vec::with_capacity(key_fn.params.items.len());
+            let mut param_names = Vec::with_capacity(key_fn.params.items.len());
+            let mut ok = true;
+            for p in &key_fn.params.items {
+                if let BindingPattern::BindingIdentifier(b) = &p.pattern
+                    && let Some(sym) = b.symbol_id.get()
+                {
+                    param_syms.push(sym);
+                    param_names.push(b.name.as_str());
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && pure_key_expr(body, self.scoping, &param_syms) {
+                let hoisted_name = format!("{}i{}", self.prefix, self.key_hoists.len());
+                let body_src = &self.source[body.span().start as usize..body.span().end as usize];
+                self.key_hoists.push(format!(
+                    "const {hoisted_name}=({})=>({body_src});",
+                    param_names.join(",")
+                ));
+                self.insertions.push((key_fn.span, hoisted_name));
+            }
         }
         let Some(Argument::ArrowFunctionExpression(callback)) = call.arguments.last() else {
             return;
@@ -618,6 +727,7 @@ impl<'a> Visit<'a> for Lists<'_, '_> {
 /// Insertions that record the captured values of inline list and observation callbacks and of function
 /// props of views, and the hoisted declarations those insertions refer to.
 pub fn insertions(
+    source: &str,
     program: &Program<'_>,
     semantic: &Semantic<'_>,
     import_source: &str,
@@ -660,6 +770,7 @@ pub fn insertions(
     };
     named.visit_program(program);
     let mut visitor = Lists {
+        source,
         semantic,
         observations,
         named: named.getters,
@@ -667,9 +778,11 @@ pub fn insertions(
         lists,
         insertions: vec![],
         sites: vec![],
+        key_hoists: vec![],
         prefix,
         runtime,
     };
     visitor.visit_program(program);
+    visitor.sites.extend(visitor.key_hoists);
     (visitor.insertions, visitor.sites)
 }

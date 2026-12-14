@@ -607,8 +607,8 @@ assert.ok(
   !bundle.includes('Could not load Lucide icon'),
   'Dynamic registry leaked into the bundle',
 );
-// Vite 8.4.2 + Effect 4.2.1: 171,705 characters including memoized Lucide geometry.
-assert.ok(bundle.length < 172_000, `Icon consumer unexpectedly large: ${bundle.length} characters`);
+// Vite 8.4.2 + Effect 4.2.1: ~179.6 kB including memoized Lucide geometry and runtime fast paths.
+assert.ok(bundle.length < 182_000, `Icon consumer unexpectedly large: ${bundle.length} characters`);
 // Build optional integrations separately so the existing core/icon bundle budget stays meaningful.
 writeFileSync(
   join(temp, 'adapters.html'),

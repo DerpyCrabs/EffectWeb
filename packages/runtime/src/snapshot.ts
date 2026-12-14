@@ -25,8 +25,14 @@ export function patchSnapshot<Model extends object>(model: Model, patch: Partial
   return patchModel(model, patch, (previous, changes) => {
     // patchModel captures the actual spread values once, including accessor/proxy results.
     const next = { ...previous, ...changes };
-    for (const key of Reflect.ownKeys(changes)) {
-      const child: unknown = Reflect.get(changes, key);
+    const record = changes as Record<PropertyKey, unknown>;
+    for (const key in record) {
+      const child = record[key];
+      if (child !== null && typeof child === 'object') protect(child);
+    }
+    const symbols = Object.getOwnPropertySymbols(changes);
+    for (let i = 0; i < symbols.length; i++) {
+      const child = record[symbols[i]!];
       if (child !== null && typeof child === 'object') protect(child);
     }
     Object.freeze(next);
@@ -77,17 +83,18 @@ function protect(item: object, record = false): void {
   if (prototype !== Object.prototype && prototype !== null) return;
   // Enumerating strings separately avoids Reflect.ownKeys' cost on ordinary data records.
   let dataOnly = true;
-  for (const key of Object.getOwnPropertyNames(item))
-    dataOnly = protectProperty(item, key) && dataOnly;
-  for (const key of Object.getOwnPropertySymbols(item))
-    dataOnly = protectProperty(item, key) && dataOnly;
+  const names = Object.getOwnPropertyNames(item);
+  for (let i = 0; i < names.length; i++) dataOnly = protectProperty(item, names[i]!) && dataOnly;
+  const symbols = Object.getOwnPropertySymbols(item);
+  for (let i = 0; i < symbols.length; i++)
+    dataOnly = protectProperty(item, symbols[i]!) && dataOnly;
   Object.freeze(item);
   if (record && dataOnly) dataRecords.add(item);
 }
 
 function protectProperty(item: object, key: PropertyKey): boolean {
   const descriptor = Object.getOwnPropertyDescriptor(item, key)!;
-  if (Object.hasOwn(descriptor, 'value')) {
+  if ('value' in descriptor) {
     const child: unknown = descriptor.value;
     if (child !== null && typeof child === 'object') protect(child);
     return true;

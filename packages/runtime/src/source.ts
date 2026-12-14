@@ -19,12 +19,19 @@ export function memoProjection<Input extends object, Args extends readonly unkno
   const cache = new WeakMap<Input, { args: Args; result: Output }>();
   return (input, ...args) => {
     const previous = cache.get(input);
-    if (
-      previous &&
-      previous.args.length === args.length &&
-      args.every((value, i) => Object.is(value, previous.args[i]))
-    )
-      return previous.result;
+    if (previous) {
+      const prevArgs = previous.args;
+      if (prevArgs.length === args.length) {
+        let same = true;
+        for (let i = 0; i < args.length; i++) {
+          if (!Object.is(args[i], prevArgs[i])) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return previous.result;
+      }
+    }
     const result = protectSnapshot(project(input, ...args));
     cache.set(input, { args, result });
     return result;
@@ -35,8 +42,8 @@ interface MappedRead {
   readonly root: Source<unknown>;
   readonly parent: MappedRead | undefined;
   readonly select: (input: unknown) => unknown;
-  readonly lineage: { generation: object };
-  generation: object | undefined;
+  readonly lineage: { generation: number };
+  generation: number;
   initialized: boolean;
   input: unknown;
   value: unknown;
@@ -111,7 +118,7 @@ export function mapSource<A, B>(
     read.initialized = false;
     // A parent may observe other inputs before a producer reuses a snapshot, including
     // through a wrapper's independent publications. Preserve its comparator history.
-    read.lineage.generation = {};
+    read.lineage.generation++;
     if (profiling)
       profileCall(
         project,
@@ -128,8 +135,8 @@ export function mapSource<A, B>(
   const read: MappedRead = {
     root: parent?.root ?? source,
     parent,
-    lineage: parent?.lineage ?? { generation: {} },
-    generation: undefined,
+    lineage: parent?.lineage ?? { generation: 0 },
+    generation: -1,
     select: (input) => select(input as A),
     initialized: false,
     input: undefined,
@@ -138,6 +145,7 @@ export function mapSource<A, B>(
   const model = parent ? () => readMapped(read) as B : () => select(source.model());
   type Observer = { listener: (value: B) => void; previous: B; active: boolean };
   const observers = new Set<Observer>();
+  let single: Observer | undefined;
   let snapshot: Observer[] | undefined;
   let stop: (() => void) | undefined;
   let connecting = false;
@@ -146,11 +154,26 @@ export function mapSource<A, B>(
     const next = select(value);
     const version = ++revision;
     if (synchronized) return;
+    if (single !== undefined) {
+      const observer = single;
+      if (observer.active && !Object.is(observer.previous, next)) {
+        observer.previous = next;
+        try {
+          observer.listener(next);
+        } catch (error) {
+          reportSafely(reportError, error);
+        }
+      }
+      if (revision === version && single === observer && Object.is(next, current))
+        synchronized = true;
+      return;
+    }
     // Reuse the publication snapshot until membership changes. Reentrant additions
     // wait for the next publication, but removal takes effect immediately.
     const before = (snapshot ??= [...observers]);
-    for (const observer of before) {
+    for (let i = 0; i < before.length; i++) {
       if (version !== revision) break;
+      const observer = before[i]!;
       if (!observer.active || Object.is(observer.previous, next)) continue;
       observer.previous = next;
       try {
@@ -168,7 +191,12 @@ export function mapSource<A, B>(
     subscribe(listener) {
       const observer = { listener, previous: model(), active: true };
       snapshot = undefined;
-      if (!observers.size) synchronized = true;
+      if (!observers.size) {
+        synchronized = true;
+        single = observer;
+      } else {
+        single = undefined;
+      }
       observers.add(observer);
       if (!stop && !connecting) {
         connecting = true;
@@ -178,6 +206,7 @@ export function mapSource<A, B>(
           snapshot = undefined;
           observer.active = false;
           observers.delete(observer);
+          single = observers.size === 1 ? observers.values().next().value : undefined;
           throw error;
         } finally {
           connecting = false;
@@ -193,7 +222,11 @@ export function mapSource<A, B>(
         if (!observers.delete(observer)) return;
         snapshot = undefined;
         observer.active = false;
-        if (observers.size) return;
+        if (observers.size) {
+          single = observers.size === 1 ? observers.values().next().value : undefined;
+          return;
+        }
+        single = undefined;
         const release = stop;
         stop = undefined;
         release?.();

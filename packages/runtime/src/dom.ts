@@ -76,22 +76,23 @@ const equal = (a: readonly unknown[], b: readonly unknown[]) => {
 let commitDepth = 0;
 let drainingCommits = false;
 const controlCommits = new Set<() => void>();
+function drainControlCommits() {
+  drainingCommits = true;
+  try {
+    for (const apply of controlCommits) {
+      controlCommits.delete(apply);
+      apply();
+    }
+  } finally {
+    drainingCommits = false;
+  }
+}
 function commitDom<A>(work: () => A): A {
   commitDepth++;
   try {
     return work();
   } finally {
-    if (--commitDepth === 0 && !drainingCommits) {
-      drainingCommits = true;
-      try {
-        for (const apply of controlCommits) {
-          controlCommits.delete(apply);
-          apply();
-        }
-      } finally {
-        drainingCommits = false;
-      }
-    }
+    if (--commitDepth === 0 && !drainingCommits && controlCommits.size) drainControlCommits();
   }
 }
 function afterDom(apply: () => void) {
@@ -239,6 +240,7 @@ export type SiteNode = readonly [
   tag: string,
   attrs: Readonly<Record<string, unknown>> | null | 0,
   children: readonly (string | 1 | SiteNode | CompiledContent)[],
+  dynamicAttrs?: 1 | readonly string[],
 ];
 /**
  * One JSX call site with nested elements: the site's static shape and the values of its
@@ -263,7 +265,8 @@ const holeCounts = new WeakMap<SiteNode, number>();
 function holeCount(site: SiteNode): number {
   let count = holeCounts.get(site);
   if (count === undefined) {
-    count = site[1] === 0 ? 1 : 0;
+    const dyn = site[3];
+    count = Array.isArray(dyn) ? dyn.length : site[1] === 0 || dyn === 1 ? 1 : 0;
     for (const child of site[2]) {
       if (child === 1) count++;
       else if (typeof child !== 'string' && !(child instanceof MarkupPlacement))
@@ -282,8 +285,20 @@ function expand(placement: BlockPlacement, deep: boolean): MarkupPlacement {
   const { values, sources } = placement;
   let cursor = 0;
   const build = (site: SiteNode): MarkupPlacement => {
-    const [tag, attrs, children] = site;
-    const applied = attrs === 0 ? (values[cursor++] as MarkupAttributes) : attrs;
+    const [tag, attrs, children, dyn] = site;
+    let applied: MarkupAttributes;
+    if (Array.isArray(dyn)) {
+      const names = dyn as readonly string[];
+      const merged: Record<string, unknown> = attrs ? { ...attrs } : {};
+      for (let i = 0; i < names.length; i++) merged[names[i]!] = values[cursor++];
+      applied = merged;
+    } else if (attrs === 0) {
+      applied = values[cursor++] as MarkupAttributes;
+    } else if (dyn === 1) {
+      applied = { ...attrs, ...(values[cursor++] as MarkupAttributes) };
+    } else {
+      applied = attrs;
+    }
     const items: unknown[] = [];
     let source: BindingSource | undefined;
     for (const child of children) {
@@ -340,24 +355,53 @@ const foreignContentMessage =
 /** Evaluate ordinary synchronous JavaScript for each immutable model publication. */
 /* @__NO_SIDE_EFFECTS__ */
 export function view<M, E = never>(render: (model: M, send: Send<E>) => JSX.Element): View<M, E> {
-  return compiled((scope, parent, before) => {
+  const build: Build<M, E> = (scope, parent, before) => {
+    const slot = new ContentSlot(parent, before, scope.report, scope.settlement);
+    scope.cleanups.push(() => slot.dispose());
     if (profiling) {
-      const slot = new ContentSlot(parent, before, scope.report, scope.settlement);
       let initial = true;
-      scope.cleanups.push(() => slot.dispose());
-      scope.watch(
-        () => [scope.value],
-        () => {
-          const cause = initial ? 'initial render' : profileCause(scope);
-          initial = false;
-          profileCall(render, 'view', cause, () => slot.set(render(scope.value as M, scope.send)));
-        },
-      );
+      let previous = scope.value;
+      const run = () => {
+        const cause = initial ? 'initial render' : profileCause(scope);
+        initial = false;
+        profileCall(render, 'view', cause, () => slot.set(render(scope.value as M, scope.send)));
+      };
+      run();
+      scope.jobs.push(() => {
+        const next = scope.value;
+        if (!Object.is(previous, next)) {
+          run();
+          previous = next;
+        }
+      });
       return slot;
     }
-    const read = () => render(scope.value as M, scope.send);
-    return text(scope, parent, before, () => [scope.value], read);
-  });
+    let previous = scope.value;
+    slot.set(render(previous as M, scope.send));
+    scope.jobs.push(() => {
+      const next = scope.value;
+      if (!Object.is(previous, next)) {
+        slot.set(render(next as M, scope.send));
+        previous = next;
+      }
+    });
+    return slot;
+  };
+  let content: ContentDefinition | undefined;
+  const definition: View<M, E> = Object.assign(
+    (props: M | MessageViewPlacement) =>
+      new SlotPlacement(
+        (content ??= {
+          mount: (parent, before, value, report, settlement) =>
+            profiling
+              ? new ViewContent(definition, parent, before, value as M, report, settlement)
+              : new DirectViewContent(render, parent, before, value as M, report, settlement),
+        }),
+        props,
+      ),
+    { build, [jsxComponent]: true as const },
+  );
+  return definition;
 }
 /* @__NO_SIDE_EFFECTS__ */
 export function compiled<M, E>(build: Build<M, E>): View<M, E> {
@@ -535,6 +579,59 @@ function contentDefinition<A>(build: Build<A, never>): ContentDefinition {
     mount: (parent, before, value, report, settlement) =>
       new DefinedContent(build, parent, before, value as A, report, settlement),
   };
+}
+/** Direct placement of a plain `view()`: owns one slot without a Scope or build fragment. */
+class DirectViewContent<M, E> implements MountedContent {
+  private readonly slot: ContentSlot;
+  private model: M;
+  private disposed = false;
+  constructor(
+    private readonly render: (model: M, send: Send<E>) => JSX.Element,
+    parent: Node,
+    before: Node | null,
+    model: M,
+    private readonly report: ReportError,
+    settlement: Settlement,
+  ) {
+    this.model = model;
+    this.slot = new ContentSlot(parent, before, report, settlement);
+    try {
+      this.slot.set(render(model, unboundSend as Send<E>));
+    } catch (error) {
+      this.disposed = true;
+      this.slot.discard();
+      throw error;
+    }
+  }
+  get start(): Node {
+    return this.slot.start;
+  }
+  get end(): Node {
+    return this.slot.end;
+  }
+  set(value: unknown) {
+    if (this.disposed) return;
+    const next = value as M;
+    if (Object.is(next, this.model) || sameFields(this.model, next)) return;
+    commitDepth++;
+    try {
+      this.slot.set(this.render(next, unboundSend as Send<E>));
+      if (!this.disposed) this.model = next;
+    } catch (error) {
+      reportSafely(this.report, error);
+    } finally {
+      if (--commitDepth === 0 && !drainingCommits && controlCommits.size) drainControlCommits();
+    }
+  }
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    const removedByAncestor = detaching;
+    const start = this.slot.start;
+    const end = this.slot.end;
+    detached(() => this.slot.dispose());
+    if (!removedByAncestor) remove(start, end);
+  }
 }
 /** A child view receives its model directly; message authority belongs to its owner. */
 class ViewContent<M, E> extends BuiltContent<M, E> {
@@ -750,7 +847,9 @@ function buildSkeleton(document: Document, site: SiteNode, svg: boolean): Elemen
 
 interface BindingPlan {
   readonly attrs: SiteNode[1];
+  readonly directAttrs: readonly string[] | undefined;
   readonly children: readonly { skip: number; nested: BindingPlan | undefined }[];
+  holeNames?: readonly (string | undefined)[];
 }
 const bindingPlans = new WeakMap<SiteNode, BindingPlan>();
 function bindingPlan(site: SiteNode): BindingPlan {
@@ -766,7 +865,7 @@ function bindingPlan(site: SiteNode): BindingPlan {
     }
     if (typeof child !== 'string' && !(child instanceof MarkupPlacement)) {
       const nested = bindingPlan(child as SiteNode);
-      if (nested.attrs === 0 || nested.children.length) {
+      if (nested.attrs === 0 || nested.directAttrs || nested.children.length) {
         children.push({ skip, nested });
         skip = 0;
         continue;
@@ -774,9 +873,37 @@ function bindingPlan(site: SiteNode): BindingPlan {
     }
     skip++;
   }
-  const plan = { attrs: site[1], children };
+  const dyn = site[3];
+  const directAttrs = Array.isArray(dyn) ? (dyn as readonly string[]) : undefined;
+  const hasDynamicObj = !directAttrs && (site[1] === 0 || dyn === 1);
+  const plan: BindingPlan = {
+    attrs: hasDynamicObj ? (0 as const) : site[1],
+    directAttrs,
+    children,
+  };
   bindingPlans.set(site, plan);
   return plan;
+}
+function collectHoleNames(plan: BindingPlan, out: (string | undefined)[]) {
+  if (plan.directAttrs) {
+    for (let i = 0; i < plan.directAttrs.length; i++) out.push(plan.directAttrs[i]);
+  } else if (plan.attrs === 0) {
+    out.push(undefined);
+  }
+  for (let i = 0; i < plan.children.length; i++) {
+    const child = plan.children[i]!;
+    if (child.nested) collectHoleNames(child.nested, out);
+    else out.push(undefined);
+  }
+}
+function planHoleNames(plan: BindingPlan): readonly (string | undefined)[] {
+  let names = plan.holeNames;
+  if (!names) {
+    const out: (string | undefined)[] = [];
+    collectHoleNames(plan, out);
+    plan.holeNames = names = out;
+  }
+  return names;
 }
 
 // Properties a user or a form reset can change without a publication. A bound one is written
@@ -837,9 +964,14 @@ class ElementMount implements MountedContent {
    * position showing plain text is just its text node, and becomes a slot the first time it
    * receives markup.
    */
-  private holes: Array<ElementMount | ContentSlot | Text> | undefined;
+  private holes: Array<ElementMount | ContentSlot | Text | Element | Binding> | undefined;
+  /** Hole kinds parallel to `holes`: 0 = Text, 1 = ElementMount, 2 = ContentSlot, 3 = direct plain attr (Element), 4 = direct Binding. */
+  private holeKinds: number[] | undefined;
+  private holeNames: readonly (string | undefined)[] | undefined;
+  private failedHoles: Set<number> | undefined;
   /** In block mode: the select elements among the positions. */
   private selects: ElementMount[] | undefined;
+  private selectBindings: Binding[] | undefined;
   private cursor = 0;
   /** The last value applied in block mode; it describes the nodes when unblocking. */
   private placed: BlockPlacement | undefined;
@@ -868,11 +1000,14 @@ class ElementMount implements MountedContent {
         // Clone the site's static tree and bind only its dynamic positions.
         this.node = skeleton.cloneNode(true) as Element;
         this.select = tag === 'select';
+        const plan = bindingPlan(site);
         this.block = site;
         this.holes = [];
+        this.holeKinds = [];
+        this.holeNames = planHoleNames(plan);
         this.placed = input;
         try {
-          this.bindBlock(bindingPlan(site), this.node, input, true);
+          this.bindBlock(plan, this.node, input, true);
         } catch (error) {
           this.disposed = true;
           detached(() => this.release());
@@ -956,13 +1091,50 @@ class ElementMount implements MountedContent {
   /** Bind the dynamic positions of a cloned site, in source order. */
   private bindBlock(plan: BindingPlan, node: Element, value: BlockPlacement, root: boolean) {
     const holes = this.holes!;
-    const { attrs, children } = plan;
+    const kinds = this.holeKinds!;
+    const { attrs, directAttrs, children } = plan;
     const values = value.values;
-    if (attrs === 0) {
+    if (directAttrs) {
+      for (let i = 0; i < directAttrs.length; i++) {
+        const name = directAttrs[i]!;
+        const val = values[this.cursor++];
+        if (isEvent(name)) {
+          holes.push(new EventBinding(node, name, val, this.report, this.settlement));
+          kinds.push(4);
+        } else if (name === 'use' || isControl(node, name)) {
+          const owned = new Scope<unknown, never>(val, unboundSend, this.report, this.settlement);
+          if (name === 'use') {
+            attach(
+              owned,
+              node,
+              () => [owned.value],
+              () => owned.value as DomMount | undefined,
+            );
+          } else {
+            bindControl(
+              owned,
+              node,
+              name,
+              () => [owned.value],
+              () => owned.value,
+            );
+            if (node.tagName === 'SELECT' && name === 'value')
+              (this.selectBindings ??= []).push(owned);
+          }
+          holes.push(owned);
+          kinds.push(4);
+        } else {
+          attribute(node, name, val, true);
+          holes.push(node);
+          kinds.push(3);
+        }
+      }
+    } else if (attrs === 0) {
       const mount = root
         ? this
         : new ElementMount('', node, null, undefined, this.report, this.settlement, node);
       holes.push(mount);
+      kinds.push(1);
       if (mount.select) (this.selects ??= []).push(mount);
       const applied = values[this.cursor++] as MarkupAttributes;
       mount.applyAttributes(applied ?? noAttributes, true);
@@ -972,7 +1144,8 @@ class ElementMount implements MountedContent {
       this.applied = attrs ?? noAttributes;
     }
     let dom = children.length ? node.firstChild : null;
-    for (const child of children) {
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i]!;
       for (let skip = child.skip; skip > 0; skip--) dom = dom!.nextSibling;
       if (!child.nested) {
         const position = this.cursor++;
@@ -981,6 +1154,7 @@ class ElementMount implements MountedContent {
           const text = plainText(shown);
           if (text !== '') (dom as Text).data = text;
           holes.push(dom as Text);
+          kinds.push(0);
           dom = dom!.nextSibling;
           continue;
         }
@@ -991,6 +1165,7 @@ class ElementMount implements MountedContent {
           value.sources?.[position],
         );
         holes.push(slot);
+        kinds.push(2);
         slot.set(shown);
         dom = slot.end.nextSibling;
         continue;
@@ -1002,43 +1177,73 @@ class ElementMount implements MountedContent {
   /** Apply new values from the same site to its dynamic positions. */
   private updateBlock(values: readonly unknown[]) {
     const holes = this.holes!;
+    const kinds = this.holeKinds!;
+    const holeNames = this.holeNames!;
+    const failed = this.failedHoles;
     const placed = this.placed!;
     const previous = placed.values;
     for (let index = 0; index < holes.length; index++) {
-      const hole = holes[index]!;
+      const kind = kinds[index]!;
       const next = values[index];
-      if (hole instanceof ElementMount) hole.updateAttributes(next as MarkupAttributes);
-      else if (hole instanceof ContentSlot) {
-        try {
-          hole.set(next);
-        } catch (error) {
-          reportSafely(this.report, error);
-        }
-      } else if (!Object.is(previous[index], next)) {
-        if (plain(next)) {
-          const text = plainText(next);
-          if (hole.data !== text) hole.data = text;
-        } else {
-          // The position receives markup for the first time: it needs a slot from now on.
-          const slot = ContentSlot.ofText(
-            hole,
-            previous[index],
-            this.report,
-            this.settlement,
-            placed.sources?.[index],
-          );
-          holes[index] = slot;
+      if (kind === 3) {
+        if (!Object.is(previous[index], next) || (failed !== undefined && failed.has(index))) {
           try {
-            slot.set(next);
+            attribute(holes[index] as Element, holeNames[index]!, next, false);
+            if (failed !== undefined) failed.delete(index);
           } catch (error) {
+            (this.failedHoles ??= new Set()).add(index);
             reportSafely(this.report, error);
           }
+        }
+      } else if (kind === 4) {
+        if (!Object.is(previous[index], next) || (failed !== undefined && failed.has(index))) {
+          try {
+            (holes[index] as Binding).set(next);
+            if (failed !== undefined) failed.delete(index);
+          } catch (error) {
+            (this.failedHoles ??= new Set()).add(index);
+            reportSafely(this.report, error);
+          }
+        }
+      } else if (kind === 0) {
+        if (!Object.is(previous[index], next)) {
+          const hole = holes[index] as Text;
+          if (plain(next)) {
+            const text = plainText(next);
+            if (hole.data !== text) hole.data = text;
+          } else {
+            // The position receives markup for the first time: it needs a slot from now on.
+            const slot = ContentSlot.ofText(
+              hole,
+              previous[index],
+              this.report,
+              this.settlement,
+              placed.sources?.[index],
+            );
+            holes[index] = slot;
+            kinds[index] = 2;
+            try {
+              slot.set(next);
+            } catch (error) {
+              reportSafely(this.report, error);
+            }
+          }
+        }
+      } else if (kind === 1) {
+        (holes[index] as ElementMount).updateAttributes(next as MarkupAttributes);
+      } else {
+        try {
+          (holes[index] as ContentSlot).set(next);
+        } catch (error) {
+          reportSafely(this.report, error);
         }
       }
       if (this.disposed) return;
     }
     const selects = this.selects;
     if (selects) for (const select of selects) select.reselect();
+    const selectBindings = this.selectBindings;
+    if (selectBindings) for (const binding of selectBindings) binding.set(binding.value);
   }
   /** Apply attributes, reporting a failure and retrying on the next publication. */
   private updateAttributes(attrs: MarkupAttributes) {
@@ -1060,12 +1265,42 @@ class ElementMount implements MountedContent {
     const site = this.block!;
     const tree = expand(this.placed!, true);
     this.block = undefined;
-    // The root's own attributes are the first position when they are dynamic.
-    this.cursor = site[1] === 0 ? 1 : 0;
+    // The root's own attributes are the first positions when they are dynamic.
+    const dyn = site[3];
+    if (Array.isArray(dyn)) {
+      this.cursor = 0;
+      this.adoptDirectAttrs(this, dyn as readonly string[], tree.attrs);
+    } else {
+      this.cursor = site[1] === 0 || dyn === 1 ? 1 : 0;
+      if (dyn === 1) {
+        this.attrs = tree.attrs;
+        this.applied = tree.attrs ?? noAttributes;
+      }
+    }
     this.adoptChildren(this, site, tree);
     this.holes = undefined;
+    this.holeKinds = undefined;
+    this.holeNames = undefined;
+    this.failedHoles = undefined;
     this.selects = undefined;
+    this.selectBindings = undefined;
     this.placed = undefined;
+  }
+  private adoptDirectAttrs(mount: ElementMount, names: readonly string[], attrs: MarkupAttributes) {
+    const holes = this.holes!;
+    const kinds = this.holeKinds!;
+    mount.attrs = attrs;
+    mount.applied = attrs ?? noAttributes;
+    for (let i = 0; i < names.length; i++) {
+      const pos = this.cursor++;
+      if (kinds[pos] === 4) {
+        const bindings = (mount.bindings ??= Object.create(null) as Record<
+          string,
+          Binding | undefined
+        >);
+        bindings[names[i]!] = holes[pos] as Binding;
+      }
+    }
   }
   private adoptChildren(mount: ElementMount, site: SiteNode, value: MarkupPlacement) {
     const children = site[2];
@@ -1146,8 +1381,17 @@ class ElementMount implements MountedContent {
     }
     const shape = child as SiteNode;
     let mount: ElementMount;
-    if (shape[1] === 0) mount = this.holes![this.cursor++] as ElementMount;
-    else {
+    const dyn = shape[3];
+    if (Array.isArray(dyn)) {
+      mount = new ElementMount('', node, null, undefined, this.report, this.settlement, node);
+      this.adoptDirectAttrs(mount, dyn as readonly string[], placement.attrs);
+    } else if (shape[1] === 0 || dyn === 1) {
+      mount = this.holes![this.cursor++] as ElementMount;
+      if (dyn === 1) {
+        mount.attrs = placement.attrs;
+        mount.applied = placement.attrs ?? noAttributes;
+      }
+    } else {
       mount = new ElementMount('', node, null, undefined, this.report, this.settlement, node);
       mount.attrs = placement.attrs;
       mount.applied = placement.attrs ?? noAttributes;
@@ -1166,17 +1410,36 @@ class ElementMount implements MountedContent {
   release() {
     let errors: unknown[] | undefined;
     const holes = this.holes;
-    if (holes)
+    const kinds = this.holeKinds;
+    if (holes && kinds) {
+      let hasDirectBindings = false;
       for (let index = 0; index < holes.length; index++) {
+        const kind = kinds[index]!;
+        if (kind === 0 || kind === 3) continue;
+        if (kind === 4) {
+          hasDirectBindings = true;
+          continue;
+        }
         const hole = holes[index]!;
         if (hole === this) continue;
         try {
-          if (hole instanceof ElementMount) hole.release();
-          else if (hole instanceof ContentSlot) hole.dispose();
+          if (kind === 1) (hole as ElementMount).release();
+          else (hole as ContentSlot).dispose();
         } catch (error) {
           (errors ??= []).push(error);
         }
       }
+      if (hasDirectBindings) {
+        for (let index = holes.length - 1; index >= 0; index--) {
+          if (kinds[index] !== 4) continue;
+          try {
+            (holes[index] as Binding).dispose();
+          } catch (error) {
+            (errors ??= []).push(error);
+          }
+        }
+      }
+    }
     const slots = this.slots;
     if (slots)
       for (let index = 0; index < slots.length; index++) {
@@ -1447,42 +1710,76 @@ type Observation = {
 const observationDefinition = contentDefinition<Observation>((scope, parent, before) => {
   let unsubscribe = () => {};
   let source = scope.value.source;
-  const child = new Scope(source.model(), unboundSend, scope.report, scope.settlement);
+  let value = source.model();
+  let lastCaptures = scope.value.captures;
+  let lastRender = scope.value.render;
+  let failed = false;
+  const slot = new ContentSlot(parent, before, scope.report, scope.settlement);
   scope.cleanups.push(
-    () => child.dispose(),
+    () => slot.dispose(),
     () => unsubscribe(),
   );
-  const range = text(
-    child,
-    parent,
-    before,
-    () => {
-      const { captures, render, source } = scope.value;
-      return captures ? [child.value, source, ...captures] : [child.value, render];
-    },
-    () => scope.value.render(child.value),
-  );
-  const connect = () => {
+  const apply = (nextValue: unknown, obs: Observation) => {
+    if (scope.disposed) return;
+    commitDepth++;
+    try {
+      slot.set(obs.render(nextValue));
+      value = nextValue;
+      lastCaptures = obs.captures;
+      lastRender = obs.render;
+      failed = false;
+    } catch (error) {
+      failed = true;
+      reportSafely(scope.report, error);
+    } finally {
+      if (--commitDepth === 0 && !drainingCommits && controlCommits.size) drainControlCommits();
+    }
+  };
+  slot.set(lastRender(value));
+  const sync = (nextValue: unknown, forceSourceChange = false) => {
+    const obs = scope.value;
+    if (
+      !failed &&
+      !forceSourceChange &&
+      Object.is(value, nextValue) &&
+      (obs.captures && lastCaptures
+        ? equal(lastCaptures, obs.captures)
+        : Object.is(lastRender, obs.render))
+    )
+      return;
+    apply(nextValue, obs);
+  };
+  const connect = (changedSource: boolean) => {
     if (scope.disposed) return;
     const current = source;
-    const release = current.subscribe((value) => {
-      if (!scope.disposed && source === current) child.publish(value);
+    const release = current.subscribe((published) => {
+      if (scope.disposed || source !== current) return;
+      afterDom(() => {
+        if (scope.disposed || source !== current) return;
+        if (profiling)
+          profileCall('mounted source', 'publication', 'source notification', () =>
+            sync(published),
+          );
+        else sync(published);
+      });
     });
     if (scope.disposed || source !== current) release();
     else {
       unsubscribe = release;
-      child.set(current.model());
+      const latest = current.model();
+      if (changedSource || !Object.is(latest, value)) sync(latest, changedSource);
     }
   };
-  connect();
+  connect(false);
   scope.jobs.push(() => {
     if (source !== scope.value.source) {
       unsubscribe();
+      unsubscribe = () => {};
       source = scope.value.source;
-      connect();
-    } else child.set(source.model());
+      connect(true);
+    } else sync(source.model());
   });
-  return range;
+  return slot;
 });
 
 /** Render a declared source in its own subscribed region. No dependencies are inferred. */
@@ -1551,23 +1848,28 @@ function clear(start: Node, end: Node) {
 }
 
 /** Keep the longest ordered run mounted in place; only insert/move the other rows. */
-function stationaryIndices(order: readonly number[]): Set<number> {
-  const tails: number[] = [];
-  const previous = Array.from({ length: order.length }, () => -1);
-  for (let index = 0; index < order.length; index++) {
-    if (order[index]! < 0) continue;
-    let low = 0,
-      high = tails.length;
+function stationaryIndices(order: Int32Array | readonly number[]): Uint8Array {
+  const len = order.length;
+  const tails = new Int32Array(len);
+  const previous = new Int32Array(len);
+  let tailLen = 0;
+  for (let index = 0; index < len; index++) {
+    const val = order[index]!;
+    if (val < 0) continue;
+    let low = 0;
+    let high = tailLen;
     while (low < high) {
       const middle = (low + high) >>> 1;
-      if (order[tails[middle]!]! < order[index]!) low = middle + 1;
+      if (order[tails[middle]!]! < val) low = middle + 1;
       else high = middle;
     }
     previous[index] = low ? tails[low - 1]! : -1;
     tails[low] = index;
+    if (low === tailLen) tailLen++;
   }
-  const result = new Set<number>();
-  for (let index = tails.at(-1) ?? -1; index >= 0; index = previous[index]!) result.add(index);
+  const result = new Uint8Array(len);
+  for (let index = tailLen ? tails[tailLen - 1]! : -1; index >= 0; index = previous[index]!)
+    result[index] = 1;
   return result;
 }
 const svgNamespace = 'http://www.w3.org/2000/svg';
@@ -1698,6 +2000,7 @@ export function mountViewWithSettlement<M, E>(
     };
   });
 }
+let hasClassList = false;
 const classTokens = new WeakMap<Element, Set<string>>();
 // CSS properties whose numbers are not lengths. Every other numeric style value gets `px`.
 const unitlessStyles = new Set([
@@ -1755,12 +2058,34 @@ function styleValue(property: string, value: unknown): string {
   }
   return scalar(value);
 }
+const attrAliases: Readonly<Record<string, string>> = attributeData.aliases;
+const attrBooleanValues: Readonly<Record<string, Readonly<Record<string, string>>>> =
+  attributeData.booleanValues;
+const attrProperties: Readonly<Record<string, string>> = attributeData.properties;
 let booleanAttributes: Set<string> | undefined;
+let booleanishAttributes: Set<string> | undefined;
+let hasStyleObjects = false;
+const cssPropNames = new Map<string, string>();
+function cssProperty(property: string): string {
+  let cached = cssPropNames.get(property);
+  if (cached === undefined) {
+    cached = property.startsWith('--')
+      ? property
+      : property.replace(/[A-Z]/gu, (letter) => `-${letter.toLowerCase()}`);
+    cssPropNames.set(property, cached);
+  }
+  return cached;
+}
 const styleProperties = new WeakMap<Element, Set<string>>();
-const styleSnapshots = new WeakMap<
-  Element,
-  { readonly entries: readonly (readonly [string, unknown])[]; readonly cssText: string }
->();
+interface StyleSnapshot {
+  readonly keys: readonly string[];
+  readonly cssKeys: readonly string[];
+  readonly values: unknown[];
+  readonly formatted: string[];
+  readonly hasShorthand: boolean;
+  cssText: string;
+}
+const styleSnapshots = new WeakMap<Element, StyleSnapshot>();
 const styleShorthands = new Map<string, boolean>();
 function styleShorthand(element: Element, property: string): boolean {
   if (property.startsWith('--')) return false;
@@ -1772,19 +2097,6 @@ function styleShorthand(element: Element, property: string): boolean {
     styleShorthands.set(property, shorthand);
   }
   return shorthand;
-}
-function sameStyleEntries(
-  before: readonly (readonly [string, unknown])[],
-  after: readonly (readonly [string, unknown])[],
-): boolean {
-  if (before.length !== after.length) return false;
-  // Order matters for overlapping shorthand and longhand declarations.
-  for (let index = 0; index < after.length; index++) {
-    const entry = after[index]!;
-    const previous = before[index]!;
-    if (entry[0] !== previous[0] || !Object.is(entry[1], previous[1])) return false;
-  }
-  return true;
 }
 /** Cloning copies CSS declarations but not the reconciliation metadata of the template. */
 function scalar(value: unknown, element?: Element, name?: string): string {
@@ -1803,51 +2115,132 @@ function scalar(value: unknown, element?: Element, name?: string): string {
 /** `fresh` marks a cloned element with no attributes yet: nothing to compare or remove. */
 export function attribute(element: Element, name: string, value: unknown, fresh = false) {
   if (fresh && value == null) return;
-  const aliases: Readonly<Record<string, string>> = attributeData.aliases;
-  const key = aliases[name] ?? name;
-  const booleanValues: Readonly<Record<string, Readonly<Record<string, string>>>> =
-    attributeData.booleanValues;
-  if (typeof value === 'boolean') value = booleanValues[key]?.[String(value)] ?? value;
+  const key = attrAliases[name] ?? name;
+  if (typeof value === 'string') {
+    if (key === 'class') {
+      if (element.namespaceURI !== svgNamespace) {
+        if (fresh || element.className !== value) element.className = value;
+      } else if (fresh || element.getAttribute('class') !== value) {
+        element.setAttribute('class', value);
+      }
+      if (hasClassList && !fresh) {
+        const tokens = classTokens.get(element);
+        if (tokens)
+          for (const token of tokens)
+            if (!element.classList.contains(token)) element.classList.add(token);
+      }
+      return;
+    }
+    if (name === 'value' && 'value' in element && element.localName !== 'option') {
+      if (element.value !== value) element.value = value;
+      return;
+    }
+    if (name !== 'classList') {
+      if (fresh || element.getAttribute(key) !== value) element.setAttribute(key, value);
+      if (name === 'style' && hasStyleObjects) {
+        styleSnapshots.delete(element);
+        if ('style' in element)
+          styleProperties.set(element, new Set(Array.from(element.style as CSSStyleDeclaration)));
+      }
+      return;
+    }
+  }
+  if (typeof value === 'boolean') value = attrBooleanValues[key]?.[String(value)] ?? value;
   if (name === 'classList') {
+    hasClassList = true;
     const tokens = (value ?? {}) as Record<string, boolean>;
     const next = new Set<string>();
     for (const [classes, enabled] of Object.entries(tokens))
       for (const token of classes.split(/\s+/u).filter(Boolean)) if (enabled) next.add(token);
-    for (const token of classTokens.get(element) ?? [])
-      if (!next.has(token)) element.classList.remove(token);
+    const existing = classTokens.get(element);
+    if (existing)
+      for (const token of existing) if (!next.has(token)) element.classList.remove(token);
     for (const token of next) if (!element.classList.contains(token)) element.classList.add(token);
     classTokens.set(element, next);
   } else if (name === 'style' && value != null && typeof value === 'object' && 'style' in element) {
+    hasStyleObjects = true;
     const style = element.style as CSSStyleDeclaration;
-    const snapshot = Object.entries(value);
+    const record = value as Record<string, unknown>;
     const previous = styleSnapshots.get(element);
     const reset = !previous || previous.cssText !== style.cssText;
-    if (!reset && sameStyleEntries(previous.entries, snapshot)) return;
-    const entries = snapshot.map(
-      ([property, value]) =>
-        [
-          property.startsWith('--')
-            ? property
-            : property.replace(/[A-Z]/gu, (letter) => `-${letter.toLowerCase()}`),
-          styleValue(property, value),
-        ] as const,
-    );
-    const next = new Set(entries.map(([property]) => property));
+    if (!reset) {
+      const prevKeys = previous.keys;
+      const prevValues = previous.values;
+      let count = 0;
+      let sameKeys = true;
+      let anyChanged = false;
+      for (const prop in record) {
+        if (!Object.hasOwn(record, prop)) continue;
+        if (count >= prevKeys.length || prevKeys[count] !== prop) {
+          sameKeys = false;
+          break;
+        }
+        if (!Object.is(prevValues[count], record[prop])) anyChanged = true;
+        count++;
+      }
+      if (sameKeys && count === prevKeys.length) {
+        if (!anyChanged) return;
+        if (!previous.hasShorthand) {
+          const cssKeys = previous.cssKeys;
+          const prevFormatted = previous.formatted;
+          for (let i = 0; i < count; i++) {
+            const raw = record[prevKeys[i]!];
+            if (Object.is(prevValues[i], raw)) continue;
+            prevValues[i] = raw;
+            const nextStr = styleValue(prevKeys[i]!, raw);
+            if (nextStr !== prevFormatted[i] || nextStr === '') {
+              prevFormatted[i] = nextStr;
+              style.setProperty(cssKeys[i]!, nextStr);
+            }
+          }
+          previous.cssText = style.cssText;
+          return;
+        }
+      }
+    }
+    const keys: string[] = [];
+    const cssKeys: string[] = [];
+    const values: unknown[] = [];
+    const formatted: string[] = [];
+    const next = new Set<string>();
+    let hasShorthand = false;
+    for (const prop in record) {
+      if (!Object.hasOwn(record, prop)) continue;
+      const raw = record[prop];
+      const css = cssProperty(prop);
+      const val = styleValue(prop, raw);
+      keys.push(prop);
+      cssKeys.push(css);
+      values.push(raw);
+      formatted.push(val);
+      next.add(css);
+      if (styleShorthand(element, css)) hasShorthand = true;
+    }
     // An untracked element may carry the inline style of the template it was cloned from.
     const current =
       styleProperties.get(element) ?? (element.hasAttribute('style') ? Array.from(style) : []);
     for (const property of current) if (!next.has(property)) style.removeProperty(property);
-    for (const [property, value] of entries)
+    for (let i = 0; i < keys.length; i++) {
+      const property = cssKeys[i]!;
+      const val = formatted[i]!;
       if (
         reset ||
-        value === '' ||
+        val === '' ||
         styleShorthand(element, property) ||
-        style.getPropertyValue(property) !== value ||
+        style.getPropertyValue(property) !== val ||
         style.getPropertyPriority(property) !== ''
       )
-        style.setProperty(property, value);
+        style.setProperty(property, val);
+    }
     styleProperties.set(element, next);
-    styleSnapshots.set(element, { entries: snapshot, cssText: style.cssText });
+    styleSnapshots.set(element, {
+      keys,
+      cssKeys,
+      values,
+      formatted,
+      hasShorthand,
+      cssText: style.cssText,
+    });
   } else if (name === 'value' && 'value' in element && element.localName !== 'option') {
     // An <option> gets its value as an attribute: before its text child exists its value property reads "", so a
     // property write of "" would be skipped and the option would later fall back to its text.
@@ -1858,14 +2251,13 @@ export function attribute(element: Element, name: string, value: unknown, fresh 
     (booleanAttributes ??= new Set(attributeData.boolean)).has(key)
   ) {
     element.toggleAttribute(key, Boolean(value));
-    const properties: Readonly<Record<string, string>> = attributeData.properties;
-    const property = properties[key] ?? key;
+    const property = attrProperties[key] ?? key;
     if (typeof Reflect.get(element, property) === 'boolean')
       Reflect.set(element, property, Boolean(value));
   } else if (
     value == null ||
     (value === false &&
-      !attributeData.booleanish.includes(key) &&
+      !(booleanishAttributes ??= new Set(attributeData.booleanish)).has(key) &&
       !name.startsWith('aria-') &&
       !name.startsWith('data-'))
   ) {
@@ -1874,10 +2266,13 @@ export function attribute(element: Element, name: string, value: unknown, fresh 
     const next = scalar(value, element, name);
     if (fresh || element.getAttribute(key) !== next) element.setAttribute(key, next);
   }
-  if (key === 'class' && !fresh)
-    for (const token of classTokens.get(element) ?? [])
-      if (!element.classList.contains(token)) element.classList.add(token);
-  if (name === 'style' && (value == null || typeof value !== 'object')) {
+  if (key === 'class' && !fresh && hasClassList) {
+    const tokens = classTokens.get(element);
+    if (tokens)
+      for (const token of tokens)
+        if (!element.classList.contains(token)) element.classList.add(token);
+  }
+  if (name === 'style' && hasStyleObjects && (value == null || typeof value !== 'object')) {
     styleSnapshots.delete(element);
     if (value == null) styleProperties.delete(element);
     else if ('style' in element)
@@ -1894,12 +2289,10 @@ const controlConstraints = new Set([
   'maxlength',
   'maxLength',
 ]);
-const eventNames = new Map<string, boolean>();
 const isEvent = (name: string) => {
-  let event = eventNames.get(name);
-  if (event === undefined)
-    eventNames.set(name, (event = /^on[A-Z]/u.test(name) || name.startsWith('on:')));
-  return event;
+  if (name.length < 3 || name.charCodeAt(0) !== 111 || name.charCodeAt(1) !== 110) return false;
+  const third = name.charCodeAt(2);
+  return (third >= 65 && third <= 90) || third === 58;
 };
 /** A controlled element's edit tracking, reached from the mount root's capture listeners. */
 interface ControlState {
@@ -1909,6 +2302,7 @@ interface ControlState {
   start(): void;
   end(): void;
 }
+let controlStateCount = 0;
 const controlStates = new WeakMap<EventTarget, Set<ControlState>>();
 const controlEvents = ['input', 'compositionstart', 'compositionend'] as const;
 // Nested roots see the same event; its control state is updated once.
@@ -2081,10 +2475,11 @@ export function bindControl<M, E>(
   let states = controlStates.get(element);
   if (!states) controlStates.set(element, (states = new Set()));
   states.add(state);
+  controlStateCount++;
   scope.cleanups.push(() => {
     clearTimeout(pending);
     clearTimeout(resetPending);
-    states.delete(state);
+    if (states.delete(state)) controlStateCount--;
     if (!states.size) controlStates.delete(element);
   });
 }
@@ -2180,6 +2575,11 @@ class ContentSlot implements ContentRange {
     let value = input;
     if (Array.isArray(value)) {
       validateContent(value);
+      const previous = this.content;
+      if (previous?.definition === arrayContent) {
+        previous.mounted.set(value);
+        return;
+      }
       value = new SlotPlacement(arrayContent, value);
     }
     if (isContent(value)) {
@@ -2300,22 +2700,28 @@ export function text<M, E>(
   scope.watch(dependencies, () => slot.set(read()), source);
   return slot;
 }
-function validateContent(value: unknown, active = new Set<readonly unknown[]>()) {
-  if (Array.isArray(value)) {
-    if (active.has(value)) throw new TypeError('JSX content arrays cannot contain cycles.');
-    active.add(value);
-    for (const child of value) validateContent(child, active);
-    active.delete(value);
-  } else if (
-    !isContent(value) &&
-    value != null &&
-    !['string', 'number', 'boolean'].includes(typeof value)
-  ) {
-    throw new TypeError(
-      foreignContent(value)
-        ? foreignContentMessage
-        : 'Unsupported JSX content. Use an owned DOM host for native nodes and compiled views for objects.',
-    );
+function validateContent(value: readonly unknown[], active?: Set<readonly unknown[]>) {
+  for (let i = 0; i < value.length; i++) {
+    const child = value[i];
+    if (child == null) continue;
+    const type = typeof child;
+    if (type === 'string' || type === 'number' || type === 'boolean') continue;
+    if (Array.isArray(child)) {
+      if (!active) {
+        active = new Set();
+        active.add(value);
+      }
+      if (active.has(child)) throw new TypeError('JSX content arrays cannot contain cycles.');
+      active.add(child);
+      validateContent(child, active);
+      active.delete(child);
+    } else if (!isContent(child)) {
+      throw new TypeError(
+        foreignContent(child)
+          ? foreignContentMessage
+          : 'Unsupported JSX content. Use an owned DOM host for native nodes and compiled views for objects.',
+      );
+    }
   }
 }
 
@@ -2467,38 +2873,129 @@ const delegatedTypes = new Set<string>();
 const delegationHosts = new Map<Node, number>();
 // A root nested inside another root has already run the handlers below it.
 const delegatedThrough = new WeakMap<Event, Node>();
+let hasDelegatedThrough = false;
+let activeCurrentTarget: Node | undefined;
+let activeEventPhase = 0;
+const currentTargetDescriptor: PropertyDescriptor = {
+  configurable: true,
+  get: () => activeCurrentTarget,
+};
+const eventPhaseDescriptor: PropertyDescriptor = {
+  configurable: true,
+  get: () => activeEventPhase,
+};
 function dispatchDelegated(event: Event) {
   if (!event.bubbles) return;
   const host = event.currentTarget as Node;
   const key = delegateKey(event.type);
-  const reached = delegatedThrough.get(event);
+  const skipDisabled = disabledEvents.has(event.type);
+  // Fast path: single delegation host in light DOM without nested roots.
+  if (delegationHosts.size === 1 && !(hasDelegatedThrough && delegatedThrough.has(event))) {
+    const origin = event.target as Node | null;
+    if (origin) {
+      let node: Node | null = origin;
+      let firstNode: Node | undefined;
+      let firstBinding: EventBinding | undefined;
+      let extra: Node[] | undefined;
+      let reachedHost = false;
+      while (node) {
+        if (node.nodeType === 11) break; // ShadowRoot: fall back to composedPath.
+        const binding = delegatedHandlers(node)[key];
+        if (binding) {
+          if (!firstNode) {
+            firstNode = node;
+            firstBinding = binding;
+          } else {
+            (extra ??= []).push(node);
+          }
+        }
+        if (node === host) {
+          reachedHost = true;
+          break;
+        }
+        node = node.parentNode;
+      }
+      if (reachedHost) {
+        if (!firstNode) return;
+        const prevTarget = activeCurrentTarget;
+        const prevPhase = activeEventPhase;
+        let defined = false;
+        try {
+          if (!(skipDisabled && (firstNode as Delegating).disabled)) {
+            Object.defineProperty(event, 'currentTarget', currentTargetDescriptor);
+            Object.defineProperty(event, 'eventPhase', eventPhaseDescriptor);
+            defined = true;
+            activeCurrentTarget = firstNode;
+            activeEventPhase = firstNode === origin ? 2 : 3;
+            firstBinding!.handleEvent(event);
+          }
+          if (extra && !event.cancelBubble) {
+            for (let i = 0; i < extra.length; i++) {
+              const cur = extra[i] as Delegating;
+              const b = delegatedHandlers(cur)[key];
+              if (b && !(skipDisabled && cur.disabled)) {
+                if (!defined) {
+                  Object.defineProperty(event, 'currentTarget', currentTargetDescriptor);
+                  Object.defineProperty(event, 'eventPhase', eventPhaseDescriptor);
+                  defined = true;
+                }
+                activeCurrentTarget = cur;
+                activeEventPhase = cur === origin ? 2 : 3;
+                b.handleEvent(event);
+                if (event.cancelBubble) break;
+              }
+            }
+          }
+        } finally {
+          activeCurrentTarget = prevTarget;
+          activeEventPhase = prevPhase;
+          if (defined) {
+            delete (event as { currentTarget?: unknown }).currentTarget;
+            delete (event as { eventPhase?: unknown }).eventPhase;
+          }
+          // A handler may mount an ancestor host (e.g. a Portal on document.body) during dispatch.
+          if (delegationHosts.size > 1) {
+            delegatedThrough.set(event, host);
+            hasDelegatedThrough = true;
+          }
+        }
+        return;
+      }
+    }
+  }
+  const reached = hasDelegatedThrough ? delegatedThrough.get(event) : undefined;
   const path = event.composedPath();
   const start = reached ? path.indexOf(reached) + 1 : 0;
   const end = path.indexOf(host);
-  delegatedThrough.set(event, host);
+  if (delegationHosts.size > 1) {
+    delegatedThrough.set(event, host);
+    hasDelegatedThrough = true;
+  }
   const origin = path[0];
-  const skipDisabled = disabledEvents.has(event.type);
-  let current: Node | undefined;
+  const prevTarget = activeCurrentTarget;
+  const prevPhase = activeEventPhase;
+  let defined = false;
   try {
     for (let index = start; index <= end; index++) {
       const node = path[index] as Delegating;
       const binding = delegatedHandlers(node)[key];
       if (binding && !(skipDisabled && node.disabled)) {
-        if (!current) {
+        if (!defined) {
           // Handlers see the element they are written on, in the phase its own listener would see.
-          Object.defineProperty(event, 'currentTarget', { configurable: true, get: () => current });
-          Object.defineProperty(event, 'eventPhase', {
-            configurable: true,
-            get: () => (current === origin ? 2 : 3),
-          });
+          Object.defineProperty(event, 'currentTarget', currentTargetDescriptor);
+          Object.defineProperty(event, 'eventPhase', eventPhaseDescriptor);
+          defined = true;
         }
-        current = node;
+        activeCurrentTarget = node;
+        activeEventPhase = node === origin ? 2 : 3;
         binding.handleEvent(event);
         if (event.cancelBubble) break;
       }
     }
   } finally {
-    if (current) {
+    activeCurrentTarget = prevTarget;
+    activeEventPhase = prevPhase;
+    if (defined) {
       delete (event as { currentTarget?: unknown }).currentTarget;
       delete (event as { eventPhase?: unknown }).eventPhase;
     }
@@ -2527,7 +3024,7 @@ function dispatchNonBubblingOnce(event: Event) {
 function beginDelegatedDispatch(event: Event) {
   if (!event.bubbles) armNonBubbling(event);
   // Only redispatch needs to clear a previously reached host.
-  if (!delegatedThrough.has(event)) return;
+  if (!hasDelegatedThrough || !delegatedThrough.has(event)) return;
   const path = event.composedPath();
   for (let index = path.length - 1; index >= 0; index--) {
     if (delegationHosts.has(path[index] as Node)) {
@@ -2624,7 +3121,12 @@ class EventBinding implements Binding {
     if (this.disposed) return;
     try {
       const result = (this.value as ((event: Event) => JSX.EventResult) | undefined)?.(event);
-      if (Effect.isEffect(result) && !this.disposed) {
+      if (
+        result != null &&
+        typeof result === 'object' &&
+        Effect.isEffect(result) &&
+        !this.disposed
+      ) {
         this.effects ??= eventEffects(this.report, this.settlement);
         this.effects.accept(result);
       }
@@ -2633,7 +3135,7 @@ class EventBinding implements Binding {
     } finally {
       // Restore only after an application handler commits or rejects an edit.
       // The target also covers handlers delegated to an ancestor.
-      if (event.target && restoringEvents.has(this.type)) {
+      if (controlStateCount > 0 && event.target && restoringEvents.has(this.type)) {
         const states = controlStates.get(event.target);
         if (states) for (const state of states) state.handled(this.type, event);
       }
@@ -2785,7 +3287,15 @@ export function keyedRows<M, E, A>(
       completed && outerChanged
         ? changedComparison(comparison?.(), previousOuter, nextOuter)
         : undefined;
-    if (completed && next === previousList) {
+    if (
+      completed &&
+      (next === previousList ||
+        (previousList !== undefined &&
+          'items' in next &&
+          'items' in previousList &&
+          next.items === previousList.items &&
+          next.identity === previousList.identity))
+    ) {
       if (changed && (changed.field === null || identityField === changed.field)) {
         const previous = rows.get(changed.previous as Identity);
         const current = rows.get(changed.next as Identity);
@@ -2880,45 +3390,58 @@ export function keyedRows<M, E, A>(
       }
     }
     if (rows.size) {
-      const keep = new Set(identities);
-      let survivor = false;
-      for (const key of rows.keys())
-        if (keep.has(key)) {
-          survivor = true;
-          break;
-        }
-      if (
-        !survivor &&
-        isElement(target) &&
-        target.firstChild === ordered[0]!.range!.start &&
-        target.lastChild === end
-      ) {
-        // Every row is replaced and the list fills its container: clear it in one operation.
-        detached(() => {
-          for (const row of rows.values()) {
-            row.dispose();
-            if (scope.disposed) break;
+      // If lengths match and every incoming unique identity already exists, nothing is removed.
+      let allPresent = rows.size === identities.length;
+      if (allPresent) {
+        for (let i = 0; i < identities.length; i++) {
+          if (!rows.has(identities[i]!)) {
+            allPresent = false;
+            break;
           }
-        });
-        if (scope.disposed) return;
-        target.replaceChildren(end);
-        rows.clear();
-        previousIdentities = [];
-        ordered = [];
-      } else
-        for (const [key, row] of rows) {
-          if (keep.has(key)) continue;
-          const first = row.range!.start;
-          const last = row.range!.end;
-          detached(() => row.dispose());
-          if (scope.disposed) return;
-          remove(first, last);
-          rows.delete(key);
         }
+      }
+      if (!allPresent) {
+        const keep = new Set(identities);
+        let survivor = false;
+        for (const key of rows.keys())
+          if (keep.has(key)) {
+            survivor = true;
+            break;
+          }
+        if (
+          !survivor &&
+          isElement(target) &&
+          target.firstChild === ordered[0]!.range!.start &&
+          target.lastChild === end
+        ) {
+          // Every row is replaced and the list fills its container: clear it in one operation.
+          detached(() => {
+            for (const row of rows.values()) {
+              row.dispose();
+              if (scope.disposed) break;
+            }
+          });
+          if (scope.disposed) return;
+          target.replaceChildren(end);
+          rows.clear();
+          previousIdentities = [];
+          ordered = [];
+        } else
+          for (const [key, row] of rows) {
+            if (keep.has(key)) continue;
+            const first = row.range!.start;
+            const last = row.range!.end;
+            detached(() => row.dispose());
+            if (scope.disposed) return;
+            remove(first, last);
+            rows.delete(key);
+          }
+      }
     }
     // New rows are built into one detached fragment and enter the document together.
     let fragment: DocumentFragment | undefined;
     const nextOrdered: Row<A>[] = [];
+    const oldOrder = completed ? new Int32Array(items.length) : undefined;
     let previousIndex = -1;
     let insertion: Row<A> | undefined;
     // Failed rendering can leave row indices ahead of the actual DOM order.
@@ -2947,17 +3470,20 @@ export function keyedRows<M, E, A>(
           created.range ??= boundRange(fragment, mark);
           rows.set(key, created);
           nextOrdered[index] = created;
+          if (oldOrder) oldOrder[index] = -1;
         } else {
           // A single contiguous run can enter directly at its final position. Multiple
           // runs or reordered survivors still need the general move algorithm.
+          const oldIdx = row.index;
+          if (oldOrder) oldOrder[index] = oldIdx;
           if (fragment && !insertion) insertion = row;
-          if (row.index < previousIndex) orderChanged = true;
-          previousIndex = row.index;
+          if (oldIdx < previousIndex) orderChanged = true;
+          previousIndex = oldIdx;
           nextOrdered[index] = row;
           if (
             row.item !== item ||
-            (tracksIndex && row.index !== index) ||
-            (outerChanged && outerAffectsRow(changed, item, identities[index]))
+            (tracksIndex && oldIdx !== index) ||
+            (outerChanged && outerAffectsRow(changed, item, key))
           ) {
             row.update(item, index);
             if (scope.disposed) return;
@@ -2969,27 +3495,36 @@ export function keyedRows<M, E, A>(
         target.insertBefore(fragment, orderChanged ? end : (insertion?.range?.start ?? end));
     }
     if (orderChanged) {
-      const positions = new Map(previousIdentities.map((key, index) => [key, index]));
-      const stationary = stationaryIndices(identities.map((key) => positions.get(key) ?? -1));
+      let order: Int32Array;
+      if (oldOrder) {
+        order = oldOrder;
+      } else {
+        const positions = new Map<A | Identity, number>();
+        for (let i = 0; i < previousIdentities.length; i++)
+          positions.set(previousIdentities[i]!, i);
+        order = new Int32Array(identities.length);
+        for (let i = 0; i < identities.length; i++) order[i] = positions.get(identities[i]!) ?? -1;
+      }
+      const stationary = stationaryIndices(order);
       let anchor: Node = end;
+      const doc = ownerDocument(target);
+      const move = Reflect.get(target, 'moveBefore');
+      const hasMove = typeof move === 'function';
       for (let index = identities.length - 1; index >= 0; index--) {
-        const row = rows.get(identities[index]!)!;
+        const row = nextOrdered[index]!;
         const first = row.range!.start;
         const last = row.range!.end;
-        if (!stationary.has(index) && last.nextSibling !== anchor) {
-          const document = ownerDocument(target);
-          const focused = document.activeElement;
+        if (!stationary[index] && last.nextSibling !== anchor) {
+          const focused = doc.activeElement;
           let node: Node | null = first;
           while (node) {
             const following: Node | null = node.nextSibling;
-            const move = Reflect.get(target, 'moveBefore');
-            if (typeof move === 'function' && target.isConnected && node.isConnected)
-              move.call(target, node, anchor);
+            if (hasMove && target.isConnected && node.isConnected) move.call(target, node, anchor);
             else target.insertBefore(node, anchor);
             if (node === last) break;
             node = following;
           }
-          if (isFocusable(focused) && focused.isConnected && document.activeElement !== focused)
+          if (isFocusable(focused) && focused.isConnected && doc.activeElement !== focused)
             focused.focus({ preventScroll: true });
         }
         anchor = first;
@@ -3095,7 +3630,7 @@ export function viewRegion<M, E>(
 // Acquisitions wait for the publication to finish inserting content, then start together in one
 // microtask, deepest element first: a binding that measures its element at acquisition sees
 // the bindings of every descendant already applied, whatever order the markup registered them.
-const pendingAcquisitions: Array<{ element: Element; acquire: () => void }> = [];
+const pendingAcquisitions: Array<{ element: Element; acquire: () => void; depth: number }> = [];
 let acquisitionsQueued = false;
 function depth(element: Element) {
   let count = 0;
@@ -3103,7 +3638,7 @@ function depth(element: Element) {
   return count;
 }
 function scheduleAcquisition(element: Element, acquire: () => void) {
-  pendingAcquisitions.push({ element, acquire });
+  pendingAcquisitions.push({ element, acquire, depth: 0 });
   if (acquisitionsQueued) return;
   acquisitionsQueued = true;
   queueMicrotask(() => {
@@ -3111,9 +3646,13 @@ function scheduleAcquisition(element: Element, acquire: () => void) {
     // An acquisition that republishes schedules replacements for the next microtask, as a
     // single deferred acquisition did, so reentrant starts cannot chain inside one drain.
     const batch = pendingAcquisitions.splice(0);
-    const depths = new Map(batch.map((entry) => [entry, depth(entry.element)] as const));
-    batch.sort((a, b) => depths.get(b)! - depths.get(a)!);
-    for (const entry of batch) entry.acquire();
+    if (batch.length === 1) {
+      batch[0]!.acquire();
+      return;
+    }
+    for (let i = 0; i < batch.length; i++) batch[i]!.depth = depth(batch[i]!.element);
+    batch.sort((a, b) => b.depth - a.depth);
+    for (let i = 0; i < batch.length; i++) batch[i]!.acquire();
   });
 }
 export function attach<M, E, T extends Element>(
@@ -3140,8 +3679,13 @@ export function attach<M, E, T extends Element>(
       if (!scope.disposed && token === generation) {
         const finished = scope.settlement.begin();
         try {
-          const acquired = prepareMount(element, mount, scope.report, scope.settlement.runtime);
-          Effect.runFork(acquired.closed).addObserver(finished);
+          const acquired = prepareMount(
+            element,
+            mount,
+            scope.report,
+            scope.settlement.runtime,
+            finished,
+          );
           if (scope.disposed || token !== generation) acquired.dispose();
           else {
             active = acquired;

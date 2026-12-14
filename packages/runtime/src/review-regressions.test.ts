@@ -561,3 +561,69 @@ it('does not confuse scalar values with custom keys or skip other captures', asy
   stop.dispose();
   owner.dispose();
 });
+
+it('unblocks direct positional block attributes with baked statics and event bindings cleanly', async () => {
+  let clicks = 0;
+  const host = document.createElement('div');
+  const owner = modelOwner({ alt: false, label: 'one', onClick: () => clicks++ });
+  const stop = dom.mount(
+    host,
+    await compiledView<{ alt: boolean; label: string; onClick: () => void }>(`m =>
+      m.alt
+        ? <div class="alt"><button onClick={m.onClick}>{m.label}</button></div>
+        : <div class="baked" data-mode="primary" title={m.label}><button type="button" class="btn" onClick={m.onClick}><span>{m.label}</span></button></div>
+    `),
+    owner.source,
+  );
+  const root = host.firstElementChild as HTMLDivElement;
+  expect(root.className).toBe('baked');
+  expect(root.getAttribute('data-mode')).toBe('primary');
+  expect(root.title).toBe('one');
+  const button = root.querySelector('button')!;
+  expect(button.getAttribute('type')).toBe('button');
+  button.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  expect(clicks).toBe(1);
+  // Switching to a different call site on the same root tag unblocks and drops old baked statics.
+  owner.patch({ alt: true, label: 'two' });
+  expect(host.firstElementChild).toBe(root);
+  expect(root.className).toBe('alt');
+  expect(root.hasAttribute('data-mode')).toBe(false);
+  expect(root.hasAttribute('title')).toBe(false);
+  const nextButton = root.querySelector('button')!;
+  expect(nextButton.textContent).toBe('two');
+  expect(nextButton.hasAttribute('type')).toBe(false);
+  nextButton.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  expect(clicks).toBe(2);
+  stop.dispose();
+  owner.dispose();
+});
+
+it('direct view content recovers from render errors and skips identical props', () => {
+  let renders = 0;
+  const errors: unknown[] = [];
+  const Child = dom.view<{ readonly fail: boolean; readonly text: string }>((p) => {
+    renders++;
+    if (p.fail) throw new Error('boom');
+    return dom.markup('span')(null, p.text);
+  });
+  const shared = { fail: false, text: 'ok' };
+  const Parent = dom.view<{ readonly tick: number; readonly child: typeof shared }>((m) =>
+    dom.markup('div')({ 'data-tick': m.tick }, Child.call(undefined as never, m.child)),
+  );
+  const host = document.createElement('div');
+  const owner = modelOwner({ tick: 0, child: shared });
+  const stop = dom.mount(host, Parent, owner.source, { onError: (e) => errors.push(e) });
+  expect(renders).toBe(1);
+  expect(host.textContent).toBe('ok');
+  owner.patch({ tick: 1 });
+  expect(renders).toBe(1);
+  owner.patch({ child: { fail: true, text: 'bad' } });
+  expect(errors).toHaveLength(1);
+  expect(renders).toBe(2);
+  // Retrying with new valid props recovers cleanly.
+  owner.patch({ child: { fail: false, text: 'recovered' } });
+  expect(host.textContent).toBe('recovered');
+  expect(renders).toBe(3);
+  stop.dispose();
+  owner.dispose();
+});

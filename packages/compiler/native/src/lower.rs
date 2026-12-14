@@ -291,6 +291,16 @@ impl<'a> Visit<'a> for Lower<'_> {
             || name.contains('-'))
             || matches!(&opening.name, JSXElementName::NamespacedName(_));
         let mut props = vec![];
+        let mut static_props = vec![];
+        let mut dynamic_props = vec![];
+        let mut dynamic_entries: Vec<(String, String)> = vec![];
+        let mut seen_names = std::collections::HashSet::new();
+        let mut has_spread = false;
+        let mut has_duplicate_name = false;
+        let mut has_class_list = false;
+        let mut has_control_attr = false;
+        let mut has_constraint_attr = false;
+        let mut has_proto = false;
         let mut bindings = serde_json::Map::new();
         // Literal attributes (strings and bare booleans) form an immutable object the
         // compiler hoists once, so the renderer skips them by identity on every publication.
@@ -303,39 +313,80 @@ impl<'a> Visit<'a> for Lower<'_> {
             match attribute {
                 JSXAttributeItem::SpreadAttribute(spread) => {
                     static_attributes = false;
+                    has_spread = true;
                     supplied_children = true;
                     props.push(format!("...({})", self.expression(spread.argument.span())))
                 }
                 JSXAttributeItem::Attribute(attribute) => {
                     let attr_name = &self.source
                         [attribute.name.span().start as usize..attribute.name.span().end as usize];
-                    if matches!(attr_name, "value" | "checked" | "use" | "children")
-                        || attr_name.starts_with("on:")
+                    let is_bound = matches!(
+                        attr_name,
+                        "value" | "checked" | "selected" | "use" | "children"
+                    ) || attr_name.starts_with("on:")
                         || (attr_name.starts_with("on")
-                            && attr_name[2..].starts_with(|c: char| c.is_ascii_uppercase()))
-                    {
+                            && attr_name[2..].starts_with(|c: char| c.is_ascii_uppercase()));
+                    if is_bound {
                         bound_attributes = true;
+                    }
+                    if matches!(attr_name, "value" | "checked" | "selected") {
+                        has_control_attr = true;
+                    }
+                    if matches!(
+                        attr_name,
+                        "type" | "min" | "max" | "step" | "multiple" | "maxlength" | "maxLength"
+                    ) {
+                        has_constraint_attr = true;
+                    }
+                    if attr_name == "__proto__" {
+                        has_proto = true;
                     }
                     if attr_name == "children" {
                         supplied_children = true;
                     }
+                    if attr_name == "classList" {
+                        has_class_list = true;
+                    }
+                    let canonical = match attr_name {
+                        "className" => "class",
+                        "htmlFor" => "for",
+                        other => other,
+                    };
+                    if !seen_names.insert(canonical) {
+                        has_duplicate_name = true;
+                    }
                     if intrinsic && matches!(attr_name, "key" | "ref" | "innerHTML") {
                         self.errors.push((attribute.span, format!("JSX attribute {attr_name} is unsupported. Use explicit lists or owned DOM bindings.")));
                     }
+                    let mut prop_static = true;
                     let value = match &attribute.value {
                         None => "true".into(),
                         Some(JSXAttributeValue::StringLiteral(value)) => quote(&decoded(
                             value.value.as_str().expect("JSX attribute text is UTF-8"),
                         )),
                         Some(JSXAttributeValue::ExpressionContainer(container)) => {
-                            static_attributes = false;
-                            container
-                                .expression
-                                .as_expression()
-                                .map_or_else(|| "undefined".into(), |e| self.expression(e.span()))
+                            if let Some(expr) = container.expression.as_expression() {
+                                let is_literal = matches!(
+                                    expr.without_parentheses(),
+                                    Expression::NumericLiteral(_)
+                                        | Expression::BooleanLiteral(_)
+                                        | Expression::StringLiteral(_)
+                                        | Expression::NullLiteral(_)
+                                );
+                                if !is_literal {
+                                    static_attributes = false;
+                                    prop_static = false;
+                                }
+                                self.expression(expr.span())
+                            } else {
+                                static_attributes = false;
+                                prop_static = false;
+                                "undefined".into()
+                            }
                         }
                         Some(value) => {
                             static_attributes = false;
+                            prop_static = false;
                             self.expression(value.span())
                         }
                     };
@@ -344,7 +395,14 @@ impl<'a> Visit<'a> for Lower<'_> {
                     } else {
                         quote(attr_name)
                     };
-                    props.push(format!("{key}:{value}"));
+                    let entry = format!("{key}:{value}");
+                    props.push(entry.clone());
+                    if prop_static && !is_bound {
+                        static_props.push((canonical, entry));
+                    } else {
+                        dynamic_props.push(entry);
+                        dynamic_entries.push((attr_name.to_owned(), value));
+                    }
                     if let Some(JSXAttributeValue::ExpressionContainer(container)) =
                         &attribute.value
                         && let Some(expression) = container.expression.as_expression()
@@ -408,13 +466,61 @@ impl<'a> Visit<'a> for Lower<'_> {
                 || children.is_empty() && supplied_children)
             {
                 let mut holes = vec![];
-                let attributes = if props.is_empty() {
-                    "null"
+                let can_direct = !has_spread
+                    && !has_duplicate_name
+                    && !has_class_list
+                    && !supplied_children
+                    && !has_proto
+                    && !LOADING.contains(&name)
+                    && !(has_control_attr && has_constraint_attr)
+                    && !dynamic_entries.is_empty();
+                let can_split = !has_spread
+                    && !has_duplicate_name
+                    && !has_class_list
+                    && !LOADING.contains(&name)
+                    && !static_props.is_empty()
+                    && !dynamic_props.is_empty();
+                let (attributes, dynamic_descriptor) = if props.is_empty() {
+                    ("null".to_owned(), None)
                 } else if static_attributes && !bound_attributes && !LOADING.contains(&name) {
-                    attrs.as_str()
+                    (attrs.clone(), None)
+                } else if can_direct {
+                    let baked = if static_props.is_empty() {
+                        "null".to_owned()
+                    } else {
+                        let constant = format!("{}a{}", self.prefix, self.hoisted.len());
+                        self.hoisted.push(format!(
+                            "const {constant}={{{}}};",
+                            static_props
+                                .iter()
+                                .map(|(_, entry)| entry.as_str())
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        ));
+                        constant
+                    };
+                    let mut names = Vec::with_capacity(dynamic_entries.len());
+                    for (attr_name, val_expr) in &dynamic_entries {
+                        names.push(quote(attr_name));
+                        holes.push(self.hole(val_expr, None));
+                    }
+                    (baked, Some(format!("[{}]", names.join(","))))
+                } else if can_split {
+                    let baked = format!("{}a{}", self.prefix, self.hoisted.len());
+                    self.hoisted.push(format!(
+                        "const {baked}={{{}}};",
+                        static_props
+                            .iter()
+                            .map(|(_, entry)| entry.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    ));
+                    let dyn_attrs = format!("{{{}}}", dynamic_props.join(","));
+                    holes.push(self.hole(&dyn_attrs, None));
+                    (baked, Some("1".to_owned()))
                 } else {
                     holes.push(self.hole(&attrs, None));
-                    "0"
+                    ("0".to_owned(), None)
                 };
                 let nested = content.is_none()
                     && children
@@ -438,7 +544,10 @@ impl<'a> Visit<'a> for Lower<'_> {
                             .join(",")
                     }
                 };
-                let shape = format!("[{},{attributes},[{positions}]]", quote(name));
+                let shape = match dynamic_descriptor {
+                    Some(desc) => format!("[{},{attributes},[{positions}],{desc}]", quote(name)),
+                    None => format!("[{},{attributes},[{positions}]]", quote(name)),
+                };
                 if nested {
                     let constant = format!("{}k{}", self.prefix, self.hoisted.len());
                     self.hoisted.push(format!("const {constant}={shape};"));
@@ -533,6 +642,7 @@ impl<'a> Visit<'a> for Lower<'_> {
                 }
             }
         } else {
+            let static_children = children.iter().all(|child| child.literal);
             if !children.is_empty() {
                 props.push(format!(
                     "children:{}",
@@ -550,12 +660,20 @@ impl<'a> Visit<'a> for Lower<'_> {
                     }
                 ));
             }
+            let arg = if static_attributes && !has_spread && static_children {
+                let constant = format!("{}p{}", self.prefix, self.hoisted.len());
+                self.hoisted
+                    .push(format!("const {constant}={{{}}};", props.join(",")));
+                constant
+            } else {
+                format!("{{{}}}", props.join(","))
+            };
             // Components are ordinary functions. A member expression is called without its
             // object as `this`, matching a direct call of the view.
             if name.contains('.') {
-                format!("(0,{name})({{{}}})", props.join(","))
+                format!("(0,{name})({arg})")
             } else {
-                format!("{name}({{{}}})", props.join(","))
+                format!("{name}({arg})")
             }
         };
         self.edits.push((element.span, expression));

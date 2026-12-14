@@ -28,14 +28,22 @@ function previousShape(value: object) {
   }
   const keys = Object.getOwnPropertyNames(value);
   if (array) keys.splice(keys.indexOf('length'), 1);
-  const shape = keys.every((key) => dataProperty(Object.getOwnPropertyDescriptor(value, key)!))
-    ? { keys, array, repeated: false }
-    : opaque;
+  let ok = true;
+  for (let i = 0; i < keys.length; i++) {
+    if (!dataProperty(Object.getOwnPropertyDescriptor(value, keys[i]!)!)) {
+      ok = false;
+      break;
+    }
+  }
+  const shape = ok ? { keys, array, repeated: false } : opaque;
   oldShapes.set(value, shape);
   return shape;
 }
 
-function inspect(value: object, ancestors: Set<object>): Shape | typeof opaque | typeof circular {
+function inspect(
+  value: object,
+  ancestors: Set<object> | undefined,
+): Shape | typeof opaque | typeof circular {
   const cached = graphs.get(value);
   if (cached) {
     if (cached !== opaque && cached !== circular) cached.repeated = true;
@@ -46,20 +54,19 @@ function inspect(value: object, ancestors: Set<object>): Shape | typeof opaque |
     graphs.set(value, opaque);
     return opaque;
   }
-  if (ancestors.has(value)) return circular;
+  if (ancestors?.has(value)) return circular;
   const names = Object.getOwnPropertyNames(value);
   if (array) names.splice(names.indexOf('length'), 1);
   const symbols = Object.getOwnPropertySymbols(value);
-  const keys: (string | symbol)[] = symbols.length ? [...names, ...symbols] : names;
   let plain = !symbols.length;
   let entered = false;
-  for (const key of keys) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+  for (let i = 0; i < names.length; i++) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, names[i]!)!;
     if (!dataProperty(descriptor)) plain = false;
     const child: unknown = descriptor.value;
     if (child !== null && typeof child === 'object') {
       if (!entered) {
-        ancestors.add(value);
+        (ancestors ??= new Set()).add(value);
         entered = true;
       }
       if (inspect(child, ancestors) === circular) {
@@ -68,7 +75,23 @@ function inspect(value: object, ancestors: Set<object>): Shape | typeof opaque |
       }
     }
   }
-  if (entered) ancestors.delete(value);
+  if (symbols.length) {
+    for (let i = 0; i < symbols.length; i++) {
+      const descriptor = Object.getOwnPropertyDescriptor(value, symbols[i]!)!;
+      const child: unknown = descriptor.value;
+      if (child !== null && typeof child === 'object') {
+        if (!entered) {
+          (ancestors ??= new Set()).add(value);
+          entered = true;
+        }
+        if (inspect(child, ancestors) === circular) {
+          graphs.set(value, circular);
+          return circular;
+        }
+      }
+    }
+  }
+  if (entered) ancestors!.delete(value);
   const shape = plain ? { keys: names, array, repeated: false } : opaque;
   graphs.set(value, shape);
   return shape;
@@ -88,7 +111,7 @@ export function shareData<T>(previous: T, next: T, fields?: ShareFields<T>): T {
     typeof next !== 'object'
   )
     return next;
-  const shape = graphs.get(next) ?? inspect(next, new Set());
+  const shape = graphs.get(next) ?? inspect(next, undefined);
   if (shape === opaque || shape === circular) return next;
   if (!fields) return share(previous, next, shape, undefined, !comparingFields) as T;
   const outer = comparingFields;
@@ -98,6 +121,17 @@ export function shareData<T>(previous: T, next: T, fields?: ShareFields<T>): T {
   } finally {
     comparingFields = outer;
   }
+}
+
+function setOwnData(target: Record<string, unknown>, key: string, value: unknown) {
+  if (key === '__proto__')
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  else target[key] = value;
 }
 
 function share(
@@ -118,7 +152,7 @@ function share(
   const keys = shape.keys,
     oldKeys = oldShape.keys;
   let equal = keys.length === oldKeys.length && (!shape.array || value.length === old.length);
-  let changed: Map<string, unknown> | undefined;
+  let copy: Record<string, unknown> | undefined;
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i]!;
     const present = oldKeys[i] === key || Object.hasOwn(old, key);
@@ -127,31 +161,31 @@ function share(
     const custom = fields && present && Object.hasOwn(fields, key) ? fields[key] : undefined;
     let item = after;
     if (custom) item = custom(before, after);
-    else if (present && Object.is(before, after)) continue;
-    else if (after && typeof after === 'object' && before && typeof before === 'object') {
+    else if (present && Object.is(before, after)) {
+      if (copy) setOwnData(copy, key, after);
+      continue;
+    } else if (after && typeof after === 'object' && before && typeof before === 'object') {
       // A proxy can return an object different from its own data descriptor.
-      const child = graphs.get(after) ?? inspect(after, new Set());
+      const child = graphs.get(after) ?? inspect(after, undefined);
       if (child !== opaque && child !== circular)
         item = share(before, after, child, undefined, false);
     }
     if (!present || !Object.is(item, before)) equal = false;
-    if (!Object.is(item, after)) (changed ??= new Map()).set(key, item);
+    if (!Object.is(item, after)) {
+      if (!copy) {
+        copy = shape.array ? ([] as unknown as Record<string, unknown>) : {};
+        if (shape.array) copy.length = value.length;
+        for (let j = 0; j < i; j++) {
+          const prevKey = keys[j]!;
+          setOwnData(copy, prevKey, value[prevKey]);
+        }
+      }
+      setOwnData(copy, key, item);
+    } else if (copy) {
+      setOwnData(copy, key, after);
+    }
   }
-  let result: object = equal ? previous : next;
-  if (!equal && changed) {
-    const copy: Record<string, unknown> = shape.array
-      ? ([] as unknown as Record<string, unknown>)
-      : {};
-    if (shape.array) copy.length = value.length;
-    for (const key of keys)
-      Object.defineProperty(copy, key, {
-        value: changed.has(key) ? changed.get(key) : value[key],
-        enumerable: true,
-        writable: true,
-        configurable: true,
-      });
-    result = copy;
-  }
+  const result: object = equal ? previous : (copy ?? next);
   // A partial copy must keep its identity across projections. Equal or unchanged
   // subtrees already have an identity; memoize these at the root and at shared nodes.
   if (!fields && (root || shape.repeated || (result !== previous && result !== next))) {

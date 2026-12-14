@@ -55,7 +55,7 @@ try {
     for (const [name, limit] of Object.entries({
       keycloak: 20_000,
       'tanstack-form': 30_000,
-      mount: 21_000,
+      mount: 22_000,
     })) {
       assert.ok(report[name].gzip < limit, `${name} bundle exceeds ${limit} gzip bytes`);
     }

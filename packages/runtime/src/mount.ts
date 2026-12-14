@@ -76,8 +76,8 @@ function prepareComposedMount<T extends Element>(
   let bindings = mount.data as readonly (DomMount<T> | undefined)[];
   const slots: Array<MountLifetime<T> | undefined> = [];
   const pendingClose = new Set<MountLifetime<T>>();
-  const completed = Deferred.makeUnsafe<void>();
-  const closed = Deferred.await(completed);
+  let completed: Deferred.Deferred<void> | undefined;
+  let closedEffect: Effect.Effect<void> | undefined;
   let started = false;
   let disposed = false;
   let reconciling = false;
@@ -86,9 +86,17 @@ function prepareComposedMount<T extends Element>(
   const finish = () => {
     if (!finished && disposed && pendingClose.size === 0) {
       finished = true;
-      Deferred.doneUnsafe(completed, Effect.void);
+      if (completed) Deferred.doneUnsafe(completed, Effect.void);
       onClosed?.();
     }
+  };
+  const getClosed = (): Effect.Effect<void> => {
+    if (finished) return Effect.void;
+    if (!closedEffect) {
+      completed = Deferred.makeUnsafe<void>();
+      closedEffect = Deferred.await(completed);
+    }
+    return closedEffect;
   };
   const release = (lifetime: MountLifetime<T> | undefined, exit?: Exit.Exit<unknown, unknown>) => {
     try {
@@ -146,7 +154,9 @@ function prepareComposedMount<T extends Element>(
     }
   };
   return {
-    closed,
+    get closed() {
+      return getClosed();
+    },
     start: () => {
       if (started || disposed) return;
       started = true;
@@ -162,7 +172,7 @@ function prepareComposedMount<T extends Element>(
     close: () =>
       Effect.suspend(() => {
         dispose();
-        return closed;
+        return getClosed();
       }),
   };
 }
@@ -196,21 +206,29 @@ export function prepareMount<T extends Element>(
   let data = mount.data;
   let work: Exclude<Work, void> | undefined;
   let fiber: Fiber.Fiber<unknown, unknown> | undefined;
-  const resourceScope = Scope.makeUnsafe();
+  let resourceScope: Scope.Closeable | undefined;
   let started = false;
   let disposed = false;
   let released = false;
   let closingExit: Exit.Exit<unknown, unknown> | undefined;
   let changedDuringSetup = false;
-  const completed = Deferred.makeUnsafe<void>();
-  const closed = Deferred.await(completed);
+  let completed: Deferred.Deferred<void> | undefined;
+  let closedEffect: Effect.Effect<void> | undefined;
   let finished = false;
   const finish = () => {
     if (finished) return;
     finished = true;
     profileRelease?.();
-    Deferred.doneUnsafe(completed, Effect.void);
+    if (completed) Deferred.doneUnsafe(completed, Effect.void);
     onClosed?.();
+  };
+  const getClosed = (): Effect.Effect<void> => {
+    if (finished) return Effect.void;
+    if (!closedEffect) {
+      completed = Deferred.makeUnsafe<void>();
+      closedEffect = Deferred.await(completed);
+    }
+    return closedEffect;
   };
   const release = (exit: Exit.Exit<unknown, unknown> = Exit.void) => {
     closingExit ??= exit;
@@ -220,10 +238,11 @@ export function prepareMount<T extends Element>(
     if (fiber) {
       // Acquisition may finish successfully while its resources remain mounted.
       // Join acquisition before releasing its scope, including async finalizers.
+      const ownedScope = resourceScope!;
       Effect.runFork(
         Effect.gen(function* () {
           yield* Fiber.interrupt(fiber!);
-          yield* Scope.close(resourceScope, closingExit!);
+          yield* Scope.close(ownedScope, closingExit!);
         }),
       ).addObserver((exit) => {
         if (exit._tag === 'Failure') reportSafely(report, exit.cause);
@@ -254,7 +273,9 @@ export function prepareMount<T extends Element>(
     else release(exit);
   };
   return {
-    closed,
+    get closed() {
+      return getClosed();
+    },
     start() {
       if (started || disposed) return;
       started = true;
@@ -267,7 +288,8 @@ export function prepareMount<T extends Element>(
                 mount.acquire(element, () => data, domLifetime),
               )
             : mount.acquire(element, () => data, domLifetime)) ?? noCleanup;
-        if (Effect.isEffect(work)) {
+        if (typeof work === 'object' && work !== null && Effect.isEffect(work)) {
+          resourceScope = Scope.makeUnsafe();
           const acquisition = Scope.provide(work, resourceScope);
           fiber = runtime
             ? runtime.runFork(acquisition)
@@ -297,7 +319,7 @@ export function prepareMount<T extends Element>(
     close: () =>
       Effect.suspend(() => {
         dispose();
-        return closed;
+        return getClosed();
       }),
     update(next: DomMount<T>) {
       if (disposed || next.identity !== mount.identity) return false;

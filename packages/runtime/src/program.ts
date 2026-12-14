@@ -145,6 +145,8 @@ export interface ProgramHandle<Model, Message> extends RunningProgram<Model, Mes
   readonly activeKeys: () => readonly RunKey[];
   /** Whether the key has running or pending work. */
   readonly isRunning: (key: RunKey) => boolean;
+  /** Internal fast path for owners publishing an already-protected snapshot without commands. */
+  readonly publishModel: (next: Model) => boolean;
 }
 
 /**
@@ -283,6 +285,7 @@ export function createProgram<Model, Message>(options: {
     });
   let disposed = false;
   let draining = false;
+  let queueHead = 0;
   const queue: Array<{
     message: Message;
     key: RunKey | undefined;
@@ -290,6 +293,21 @@ export function createProgram<Model, Message>(options: {
   }> = [];
   const enqueue = (message: Message, key?: RunKey, valid?: () => boolean) => {
     if (disposed) return;
+    if (!draining && queueHead === queue.length && !deferred.length) {
+      if (valid && !valid()) return;
+      draining = true;
+      try {
+        step(message);
+        if (queueHead < queue.length || deferred.length) drainLoop();
+      } catch (error) {
+        abortDrain();
+        throw error;
+      } finally {
+        draining = false;
+        if (stopped.size || waiters.size) notify();
+      }
+      return;
+    }
     queue.push({ message, key, valid });
     drain();
   };
@@ -320,7 +338,7 @@ export function createProgram<Model, Message>(options: {
   const cancel = (key: RunKey, reason: 'Cancelled' | 'Superseded' | 'Disposed' = 'Cancelled') => {
     // A synchronous Effect can enqueue completion behind a reset/replacement message.
     // Its fiber is already done, but cancellation still owns that unpublished completion.
-    for (let index = queue.length - 1; index >= 0; index--)
+    for (let index = queue.length - 1; index >= queueHead; index--)
       if (queue[index]!.key !== undefined && equalKeys(queue[index]!.key!, key))
         queue.splice(index, 1);
     const previous = running.get(key);
@@ -427,86 +445,127 @@ export function createProgram<Model, Message>(options: {
     group.active.add(task);
     launch(next, group, task);
   };
+  const step = (message: Message) => {
+    const previous = current;
+    const transition = options.update(current as Model, message);
+    const next = protectSnapshot(transition.model) as Model;
+    const sync = subscriptions?.prepare(options.subscriptions!(next).items);
+    const cancellations = transition.cancel;
+    if (cancellations) for (const key of cancellations) cancel(key);
+    if (!Object.is(current, next)) {
+      current = next;
+      for (const listener of listeners) listener(current as Model);
+    }
+    inspect?.({ type: 'message', previous, message, model: current });
+    sync?.();
+    const commands = transition.commands;
+    if (!commands) return;
+    const starts: Array<() => void> = [];
+    // Admit the entire transition before launching Effects, so a later replacement can
+    // supersede earlier work in the same transaction without executing it.
+    for (const original of commands) {
+      const command = { ...original, key: copyKey(original.key) };
+      if (disposed) {
+        discard(command, 'Disposed');
+        continue;
+      }
+      const policy = command.policy;
+      let group = running.get(command.key);
+      if (policy === 'drop' && group) {
+        discard(command, 'Dropped');
+        continue;
+      }
+      if (policy === 'replace') {
+        cancel(command.key, 'Superseded');
+        group = undefined;
+      }
+      if (group && (policy === 'queue' || policy === 'latest-queued')) {
+        if (policy === 'latest-queued')
+          for (const pending of group.pending.splice(0)) discard(pending, 'Superseded');
+        group.pending.push(command);
+        commandEvent?.(command, 'queued');
+        continue;
+      }
+      if (!group) {
+        group = { active: new Set(), pending: [] };
+        running.set(command.key, group);
+      }
+      const task: Running = { command };
+      group.active.add(task);
+      const admitted = group;
+      starts.push(() => launch(command, admitted, task));
+    }
+    for (const startCommand of starts) startCommand();
+  };
+  const drainLoop = () => {
+    while ((queueHead < queue.length || deferred.length) && !disposed) {
+      if (queueHead >= queue.length) {
+        queue.length = 0;
+        queueHead = 0;
+        const next = deferred.shift()!;
+        advance(next.key, next.group);
+        continue;
+      }
+      const { message, valid } = queue[queueHead++]!;
+      if (queueHead === queue.length) {
+        queue.length = 0;
+        queueHead = 0;
+      }
+      if (valid && !valid()) continue;
+      step(message);
+    }
+    if (queueHead > 0) {
+      queue.length = 0;
+      queueHead = 0;
+    }
+  };
+  const abortDrain = () => {
+    // A failed reducer must not leave deferred work keeping awaitIdle pending.
+    for (const { key, group } of deferred) if (running.get(key) === group) cancel(key);
+    deferred.length = 0;
+    queue.length = 0;
+    queueHead = 0;
+  };
   const drain = (initialize?: Subscriptions<Message>) => {
     if (draining) return;
     draining = true;
     try {
       if (initialize) subscriptions!.prepare(initialize.items)();
-      while ((queue.length || deferred.length) && !disposed) {
-        if (!queue.length) {
-          const next = deferred.shift()!;
-          advance(next.key, next.group);
-          continue;
-        }
-        const { message, valid } = queue.shift()!;
-        if (valid && !valid()) continue;
-        const previous = current;
-        const transition = options.update(current as Model, message);
-        const next = protectSnapshot(transition.model) as Model;
-        const sync = subscriptions?.prepare(options.subscriptions!(next).items);
-        const cancellations = transition.cancel;
-        if (cancellations) for (const key of cancellations) cancel(key);
-        if (!Object.is(current, next)) {
-          current = next;
-          for (const listener of listeners) listener(current as Model);
-        }
-        inspect?.({ type: 'message', previous, message, model: current });
-        sync?.();
-        const commands = transition.commands;
-        if (!commands) continue;
-        const starts: Array<() => void> = [];
-        // Admit the entire transition before launching Effects, so a later replacement can
-        // supersede earlier work in the same transaction without executing it.
-        for (const original of commands) {
-          const command = { ...original, key: copyKey(original.key) };
-          if (disposed) {
-            discard(command, 'Disposed');
-            continue;
-          }
-          const policy = command.policy;
-          let group = running.get(command.key);
-          if (policy === 'drop' && group) {
-            discard(command, 'Dropped');
-            continue;
-          }
-          if (policy === 'replace') {
-            cancel(command.key, 'Superseded');
-            group = undefined;
-          }
-          if (group && (policy === 'queue' || policy === 'latest-queued')) {
-            if (policy === 'latest-queued')
-              for (const pending of group.pending.splice(0)) discard(pending, 'Superseded');
-            group.pending.push(command);
-            commandEvent?.(command, 'queued');
-            continue;
-          }
-          if (!group) {
-            group = { active: new Set(), pending: [] };
-            running.set(command.key, group);
-          }
-          const task: Running = { command };
-          group.active.add(task);
-          const admitted = group;
-          starts.push(() => launch(command, admitted, task));
-        }
-        for (const launch of starts) launch();
-      }
+      drainLoop();
     } catch (error) {
-      // A failed reducer must not leave deferred work keeping awaitIdle pending.
-      for (const { key, group } of deferred) if (running.get(key) === group) cancel(key);
-      deferred.length = 0;
-      queue.length = 0;
+      abortDrain();
       throw error;
     } finally {
       draining = false;
-      notify();
+      if (stopped.size || waiters.size) notify();
     }
+  };
+  const publishModel = (next: Model): boolean => {
+    if (disposed) return true;
+    if (draining || queueHead < queue.length || deferred.length || subscriptions || inspect)
+      return false;
+    draining = true;
+    try {
+      if (!Object.is(current, next)) {
+        current = next;
+        for (const listener of listeners) listener(current as Model);
+      }
+      if (queueHead < queue.length || deferred.length) drainLoop();
+    } catch (error) {
+      abortDrain();
+      throw error;
+    } finally {
+      draining = false;
+      if (stopped.size || waiters.size) notify();
+    }
+    return true;
   };
   const send: Send<Message> = (message) => enqueue(message);
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     queue.length = 0;
+    queueHead = 0;
     deferred.length = 0;
     subscriptions?.dispose();
     for (const key of running.keys()) cancel(key, 'Disposed');
@@ -525,6 +584,7 @@ export function createProgram<Model, Message>(options: {
   }
   return {
     awaitStopped,
+    publishModel,
     close: () =>
       Effect.suspend(() => {
         dispose();
