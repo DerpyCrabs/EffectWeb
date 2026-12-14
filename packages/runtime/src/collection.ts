@@ -65,37 +65,24 @@ function validateIdentities<A>(
   return previous?.length === len ? previous : (previous?.slice(0, len) ?? emptyIdentities);
 }
 
-class ValidatedRows<A> implements Rows<A> {
+class CollectionRows<A> implements Rows<A> {
   readonly length: number;
-  readonly validated = true as const;
+  readonly validated?: true;
   constructor(
     readonly items: readonly A[],
     readonly identity: (item: A, index: number) => Identity,
-    private readonly wrap: (items: readonly A[]) => Rows<A>,
+    private readonly wrap?: (items: readonly A[]) => Rows<A>,
   ) {
     this.length = items.length;
+    if (wrap) this.validated = true;
   }
   filter(predicate: (item: A, index: number) => boolean): Rows<A> {
-    return this.wrap(this.items.filter(predicate));
+    const next = this.items.filter(predicate);
+    return this.wrap ? this.wrap(next) : new CollectionRows(next, this.identity);
   }
   slice(start?: number, end?: number): Rows<A> {
-    return this.wrap(this.items.slice(start, end));
-  }
-}
-
-class KeyedRows<A> implements Rows<A> {
-  readonly length: number;
-  constructor(
-    readonly items: readonly A[],
-    readonly identity: (item: A, index: number) => Identity,
-  ) {
-    this.length = items.length;
-  }
-  filter(predicate: (item: A, index: number) => boolean): Rows<A> {
-    return new KeyedRows(this.items.filter(predicate), this.identity);
-  }
-  slice(start?: number, end?: number): Rows<A> {
-    return new KeyedRows(this.items.slice(start, end), this.identity);
+    const next = this.items.slice(start, end);
+    return this.wrap ? this.wrap(next) : new CollectionRows(next, this.identity);
   }
 }
 
@@ -139,7 +126,7 @@ function keyedRows<A>(identity: (item: A, index: number) => Identity) {
     const cached = cache.get(items);
     if (cached) return cached;
     const identities = validate(items);
-    const rows = new ValidatedRows(items, identity, from);
+    const rows = new CollectionRows(items, identity, from);
     rowIdentities.set(rows, identities);
     cache.set(items, rows);
     return rows;
@@ -215,30 +202,23 @@ export function keyed<A>(
   items: readonly A[],
   identity: (item: A, index: number) => Identity,
 ): Rows<A> {
-  return new KeyedRows(items, identity);
+  return new CollectionRows(items, identity);
 }
 
 const positionIdentity = (_item: unknown, index: number): Identity => index;
 const positionalArrays: (readonly number[] | undefined)[] = [emptyIdentities as readonly number[]];
 function positionalIdentities(length: number): readonly Identity[] {
-  if (length <= 128) {
-    let cached = positionalArrays[length];
-    if (!cached) {
-      const next: number[] = [];
-      for (let i = 0; i < length; i++) next.push(i);
-      positionalArrays[length] = cached = next;
-    }
-    return cached;
-  }
+  if (length <= 128 && positionalArrays[length]) return positionalArrays[length]!;
   const next: number[] = [];
   for (let i = 0; i < length; i++) next.push(i);
+  if (length <= 128) positionalArrays[length] = next;
   return next;
 }
 const sequenceCache = new WeakMap<readonly unknown[], Rows<unknown>>();
 const wrapSequence = (items: readonly unknown[]): Rows<unknown> => {
   let cached = sequenceCache.get(items);
   if (!cached) {
-    cached = new ValidatedRows(items, positionIdentity, wrapSequence);
+    cached = new CollectionRows(items, positionIdentity, wrapSequence);
     rowIdentities.set(cached, positionalIdentities(items.length));
     sequenceCache.set(items, cached);
   }

@@ -9,6 +9,7 @@ import * as Fiber from 'effect/Fiber';
 import * as Scope from 'effect/Scope';
 import * as Exit from 'effect/Exit';
 import type { UiRuntime } from './runtime.js';
+import type { Settlement } from './settlement.js';
 export { Portal, type PortalProps } from './dom.js';
 /** Setup may return nothing, a cleanup, a disposable, or an Effect finalized with the element. */
 type Work =
@@ -17,6 +18,8 @@ type Work =
   | { update: () => void }
   | { dispose: () => void; update?: () => void }
   | Effect.Effect<unknown, unknown, Scope.Scope>;
+const prepareMountKey = Symbol.for('effectweb/prepareMount');
+const attachMountKey = Symbol.for('effectweb/attachMount');
 export interface DomMount<T extends Element = Element> {
   readonly identity: unknown;
   readonly data: unknown;
@@ -30,7 +33,8 @@ export function domMount<T extends Element>(
     identity: start,
     data: undefined,
     acquire: (element, _input, lifetime) => start(element, lifetime),
-  };
+    [attachMountKey]: attachMount,
+  } as DomMount<T>;
 }
 /**
  * A DOM lifecycle that follows changing data. Setup runs once; return `{ update }` (plus `dispose` for cleanup) and
@@ -46,7 +50,8 @@ export function domBinding<T extends Element, A>(
     identity: options ? options.identity : acquire,
     data,
     acquire: (element, input, lifetime) => acquire(element, input as () => A, lifetime),
-  };
+    [attachMountKey]: attachMount,
+  } as DomMount<T>;
 }
 
 const composedIdentity = Symbol('composed mounts');
@@ -55,7 +60,13 @@ const composedIdentity = Symbol('composed mounts');
 export function composeMounts<T extends Element>(
   bindings: readonly (DomMount<T> | undefined)[],
 ): DomMount<T> {
-  return { identity: composedIdentity, data: bindings, acquire: () => {} };
+  return {
+    identity: composedIdentity,
+    data: bindings,
+    acquire: () => {},
+    [prepareMountKey]: prepareComposedMount,
+    [attachMountKey]: attachMount,
+  } as DomMount<T>;
 }
 
 interface MountLifetime<T extends Element> {
@@ -186,8 +197,8 @@ export function prepareMount<T extends Element>(
   runtime?: UiRuntime<never>,
   onClosed?: () => void,
 ): MountLifetime<T> {
-  if (mount.identity === composedIdentity)
-    return prepareComposedMount(element, mount, report, runtime, onClosed);
+  const custom = (mount as { readonly [prepareMountKey]?: typeof prepareMount })[prepareMountKey];
+  if (custom && custom !== prepareMount) return custom(element, mount, report, runtime, onClosed);
   const profileTarget =
     profiling &&
     (typeof mount.identity === 'function' ||
@@ -337,6 +348,83 @@ export function prepareMount<T extends Element>(
     },
     dispose,
   };
+}
+// Acquisitions wait for the publication to finish inserting content, then start together in one
+// microtask, deepest element first: a binding that measures its element at acquisition sees
+// the bindings of every descendant already applied, whatever order the markup registered them.
+const pendingAcquisitions: Array<{ element: Element; acquire: () => void; depth: number }> = [];
+let acquisitionsQueued = false;
+function depth(element: Element) {
+  let count = 0;
+  for (let node: Node | null = element.parentNode; node; node = node.parentNode) count++;
+  return count;
+}
+function scheduleAcquisition(element: Element, acquire: () => void) {
+  pendingAcquisitions.push({ element, acquire, depth: 0 });
+  if (acquisitionsQueued) return;
+  acquisitionsQueued = true;
+  queueMicrotask(() => {
+    acquisitionsQueued = false;
+    // An acquisition that republishes schedules replacements for the next microtask, as a
+    // single deferred acquisition did, so reentrant starts cannot chain inside one drain.
+    const batch = pendingAcquisitions.splice(0);
+    if (batch.length === 1) {
+      batch[0]!.acquire();
+      return;
+    }
+    for (let i = 0; i < batch.length; i++) batch[i]!.depth = depth(batch[i]!.element);
+    batch.sort((a, b) => b.depth - a.depth);
+    for (let i = 0; i < batch.length; i++) batch[i]!.acquire();
+  });
+}
+function attachMount<T extends Element>(
+  scope: {
+    readonly disposed: boolean;
+    readonly report: ReportError;
+    readonly settlement: Settlement;
+    readonly cleanups: Array<() => void>;
+  },
+  element: T,
+  initial: DomMount<T>,
+) {
+  let generation = 0;
+  let active: MountLifetime<T> | undefined;
+  scope.cleanups.push(() => {
+    generation++;
+    active?.dispose(scope.settlement.exit);
+    active = undefined;
+  });
+  const update = (mount: DomMount<T> | undefined) => {
+    if (mount && active?.update(mount)) return;
+    const token = ++generation;
+    active?.dispose();
+    active = undefined;
+    if (!mount) return;
+    scheduleAcquisition(element, () => {
+      if (!scope.disposed && token === generation) {
+        const finished = scope.settlement.begin();
+        try {
+          const acquired = prepareMount(
+            element,
+            mount,
+            scope.report,
+            scope.settlement.runtime,
+            finished,
+          );
+          if (scope.disposed || token !== generation) acquired.dispose();
+          else {
+            active = acquired;
+            acquired.start();
+          }
+        } catch (error) {
+          finished();
+          reportSafely(scope.report, error);
+        }
+      }
+    });
+  };
+  update(initial);
+  return update;
 }
 export function startMount<T extends Element>(
   element: T,

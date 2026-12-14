@@ -9,11 +9,6 @@ import type { Settlement } from './settlement.js';
 export function eventEffects(report: ReportError, settlement?: Settlement) {
   const active = new Set<{ fiber?: Fiber.Fiber<unknown, unknown> }>();
   let disposed = false;
-  const stop = () => {
-    const previous = [...active];
-    active.clear();
-    for (const token of previous) if (token.fiber) Effect.runFork(Fiber.interrupt(token.fiber));
-  };
   return {
     /** Every returned Effect runs; work that needs a policy goes through an owner. */
     accept(effect: Effect.Effect<unknown, unknown, Scope.Scope>) {
@@ -33,9 +28,7 @@ export function eventEffects(report: ReportError, settlement?: Settlement) {
             reportSafely(report, exit.cause);
           finished?.();
         });
-        if (disposed || !active.has(token)) {
-          Effect.runFork(Fiber.interrupt(fiber));
-        }
+        if (disposed || !active.has(token)) Effect.runFork(Fiber.interrupt(fiber));
       } catch (error) {
         finished?.();
         active.delete(token);
@@ -44,7 +37,9 @@ export function eventEffects(report: ReportError, settlement?: Settlement) {
     },
     dispose() {
       disposed = true;
-      stop();
+      const previous = [...active];
+      active.clear();
+      for (const token of previous) if (token.fiber) Effect.runFork(Fiber.interrupt(token.fiber));
     },
   };
 }

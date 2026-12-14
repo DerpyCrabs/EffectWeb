@@ -14,6 +14,10 @@ export {
   child,
   unboundSend,
   bindControl,
+  controls,
+  styleObjects,
+  classLists,
+  events,
   mount,
 } from 'effectweb/dom';
 export { modelOwner } from 'effectweb';

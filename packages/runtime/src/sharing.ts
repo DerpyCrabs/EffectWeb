@@ -12,6 +12,12 @@ function dataProperty(descriptor: PropertyDescriptor): boolean {
   return descriptor.enumerable === true && Object.hasOwn(descriptor, 'value');
 }
 
+function ownNames(value: object, array: boolean) {
+  const keys = Object.getOwnPropertyNames(value);
+  if (array) keys.splice(keys.indexOf('length'), 1);
+  return keys;
+}
+
 // A record supplied only on the previous side needs a shallow descriptor check.
 function previousShape(value: object) {
   const checked = graphs.get(value);
@@ -26,8 +32,7 @@ function previousShape(value: object) {
     oldShapes.set(value, opaque);
     return opaque;
   }
-  const keys = Object.getOwnPropertyNames(value);
-  if (array) keys.splice(keys.indexOf('length'), 1);
+  const keys = ownNames(value, array);
   let ok = true;
   for (let i = 0; i < keys.length; i++) {
     if (!dataProperty(Object.getOwnPropertyDescriptor(value, keys[i]!)!)) {
@@ -55,14 +60,14 @@ function inspect(
     return opaque;
   }
   if (ancestors?.has(value)) return circular;
-  const names = Object.getOwnPropertyNames(value);
-  if (array) names.splice(names.indexOf('length'), 1);
+  const names = ownNames(value, array);
   const symbols = Object.getOwnPropertySymbols(value);
   let plain = !symbols.length;
   let entered = false;
-  for (let i = 0; i < names.length; i++) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, names[i]!)!;
-    if (!dataProperty(descriptor)) plain = false;
+  const all: readonly PropertyKey[] = symbols.length ? [...names, ...symbols] : names;
+  for (let i = 0; i < all.length; i++) {
+    const descriptor = Object.getOwnPropertyDescriptor(value, all[i]!)!;
+    if (plain && !dataProperty(descriptor)) plain = false;
     const child: unknown = descriptor.value;
     if (child !== null && typeof child === 'object') {
       if (!entered) {
@@ -72,22 +77,6 @@ function inspect(
       if (inspect(child, ancestors) === circular) {
         graphs.set(value, circular);
         return circular;
-      }
-    }
-  }
-  if (symbols.length) {
-    for (let i = 0; i < symbols.length; i++) {
-      const descriptor = Object.getOwnPropertyDescriptor(value, symbols[i]!)!;
-      const child: unknown = descriptor.value;
-      if (child !== null && typeof child === 'object') {
-        if (!entered) {
-          (ancestors ??= new Set()).add(value);
-          entered = true;
-        }
-        if (inspect(child, ancestors) === circular) {
-          graphs.set(value, circular);
-          return circular;
-        }
       }
     }
   }
@@ -171,19 +160,12 @@ function share(
         item = share(before, after, child, undefined, false);
     }
     if (!present || !Object.is(item, before)) equal = false;
-    if (!Object.is(item, after)) {
-      if (!copy) {
-        copy = shape.array ? ([] as unknown as Record<string, unknown>) : {};
-        if (shape.array) copy.length = value.length;
-        for (let j = 0; j < i; j++) {
-          const prevKey = keys[j]!;
-          setOwnData(copy, prevKey, value[prevKey]);
-        }
-      }
-      setOwnData(copy, key, item);
-    } else if (copy) {
-      setOwnData(copy, key, after);
+    if (!Object.is(item, after) && !copy) {
+      copy = shape.array ? ([] as unknown as Record<string, unknown>) : {};
+      if (shape.array) copy.length = value.length;
+      for (let j = 0; j < i; j++) setOwnData(copy, keys[j]!, value[keys[j]!]);
     }
+    if (copy) setOwnData(copy, key, item);
   }
   const result: object = equal ? previous : (copy ?? next);
   // A partial copy must keep its identity across projections. Equal or unchanged

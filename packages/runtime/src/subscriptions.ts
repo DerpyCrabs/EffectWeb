@@ -2,9 +2,9 @@ import * as Cause from 'effect/Cause';
 import * as Effect from 'effect/Effect';
 import * as Fiber from 'effect/Fiber';
 import type * as Scope from 'effect/Scope';
-import * as Stream from 'effect/Stream';
+import type * as Stream from 'effect/Stream';
 import { copyKey, encodeKey } from './command-key.js';
-import type { RunKey } from './program.js';
+import { runProgramStream, type RunKey } from './program.js';
 import type { UiRuntime } from './runtime.js';
 
 /** One stream per key for as long as the model requests it. Include changing inputs in the key. */
@@ -90,11 +90,9 @@ function subscriptionSet<Message>(
         if (!valid()) return;
         observe?.(entry.key, 'started');
         if (!valid()) return;
-        yield* Stream.runForEach(entry.stream, (message) =>
-          Effect.sync(() => {
-            if (valid()) publish(message, valid);
-          }),
-        );
+        yield* runProgramStream(entry.stream, (message) => {
+          if (valid()) publish(message, valid);
+        });
       });
       const fiber = runtime ? runtime.runFork(read) : Effect.runFork(Effect.scoped(read));
       entry.fiber = fiber;

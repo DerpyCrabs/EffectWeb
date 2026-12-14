@@ -91,8 +91,8 @@ it('keeps bubbling along the dispatch path when the target removes itself', () =
   const owner = modelOwner({ show: true });
   const host = document.createElement('div');
   const seen: string[] = [];
-  const div = dom.markup('div'),
-    button = dom.markup('button');
+  const div = dom.markup('div', undefined, dom.events),
+    button = dom.markup('button', undefined, dom.events);
   const stop = dom.mount(
     host,
     dom.view<{ show: boolean }>((m) =>
@@ -126,12 +126,16 @@ it.each([true, false])(
     const host = document.createElement('div');
     const outer = dom.mount(
       host,
-      dom.view(() => dom.markup('section')({ onClick: () => seen.push('outer') })),
+      dom.view(() =>
+        dom.markup('section', undefined, dom.events)({ onClick: () => seen.push('outer') }),
+      ),
       {},
     );
     const inner = dom.mount(
       host.querySelector('section')!,
-      dom.view(() => dom.markup('button')({ onClick: () => seen.push('inner') })),
+      dom.view(() =>
+        dom.markup('button', undefined, dom.events)({ onClick: () => seen.push('inner') }),
+      ),
       {},
     );
     const event = new Event('click', { bubbles });

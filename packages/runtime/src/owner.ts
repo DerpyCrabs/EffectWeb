@@ -177,23 +177,12 @@ export function modelOwner<Model extends object, R>(
 }
 
 /** What an owner needs to run its work: owner commands are always `action`s. */
-type OwnerRuntime<R> = Pick<UiRuntime<R>, 'runFork' | 'command'>;
-/**
- * Run an owner's work with a fixed context. Lighter than `uiRuntime`, which also provides
- * stream commands, so an owner given a `context` does not pull the Stream module in.
- */
+type OwnerRuntime<R> = Pick<UiRuntime<R>, 'runFork' | 'provide'>;
 function contextRunner<R>(context: Context.Context<R>): OwnerRuntime<R> {
   const run = Effect.runForkWith(context);
   return {
     runFork: (effect) => run(Effect.scoped(effect)),
-    command: (command) =>
-      ({
-        ...command,
-        action: Effect.provideContext(
-          Effect.scoped((command as { action: Effect.Effect<void, unknown, R> }).action),
-          context,
-        ),
-      }) as OwnedCommand<never>,
+    provide: (effect) => Effect.provideContext(effect, context),
   };
 }
 
@@ -225,15 +214,8 @@ export function createModelOwner<Model extends object, R>(
   let resourcesDisposed = false;
   const source = createProgram<Model, Batch>({
     initial,
-    ...(options.onDefect ? { onDefect: options.onDefect } : {}),
-    ...(options.runtime
-      ? {
-          runtime: {
-            runFork: <A, E>(effect: Effect.Effect<A, E, Scope.Scope>) =>
-              options.runtime!.runFork(effect),
-          },
-        }
-      : {}),
+    onDefect: options.onDefect,
+    runtime: options.runtime,
     update(snapshot, operations) {
       let model = snapshot as Model;
       const single = operations.length === 1 ? operations[0] : undefined;
@@ -267,7 +249,14 @@ export function createModelOwner<Model extends object, R>(
         model,
         cancel: [...cancel],
         commands: commands.map((command) =>
-          options.runtime ? options.runtime.command(command) : (command as OwnedCommand<Batch>),
+          options.runtime
+            ? ({
+                ...command,
+                action: options.runtime.provide(
+                  Effect.scoped((command as { action: Effect.Effect<void, unknown, R> }).action),
+                ),
+              } as OwnedCommand<Batch>)
+            : (command as OwnedCommand<Batch>),
         ),
       };
     },
@@ -338,10 +327,13 @@ export function createModelOwner<Model extends object, R>(
   };
   // Built on first use: most owners are disposed synchronously and never need it.
   let closing: Effect.Effect<void> | undefined;
-  const close = () =>
-    (closing ??= Effect.runSync(
-      Effect.cached(
-        Effect.uninterruptible(
+  let closeDone: Deferred.Deferred<void> | undefined;
+  const close = (): Effect.Effect<void> =>
+    (closing ??= Effect.suspend(() => {
+      if (closeDone) return Deferred.await(closeDone);
+      const done = (closeDone = Deferred.makeUnsafe<void>());
+      return Effect.uninterruptible(
+        Effect.onExit(
           Effect.gen(function* () {
             disposed = true;
             discardUnstarted();
@@ -366,9 +358,13 @@ export function createModelOwner<Model extends object, R>(
                 new AggregateError(errors, 'Owner cleanup failed.'),
               );
           }),
+          (exit) =>
+            Effect.sync(() => {
+              Deferred.doneUnsafe(done, exit);
+            }),
         ),
-      ),
-    ));
+      );
+    }));
   const run = <A, E>(
     key: RunKey,
     effect: Effect.Effect<A, E, R | Scope.Scope>,

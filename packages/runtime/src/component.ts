@@ -7,13 +7,19 @@ import type { Subscriptions } from './subscriptions.js';
 import * as Stream from 'effect/Stream';
 import type { OwnedTransition, Program, ProgramEvent, Send, Transition } from './program.js';
 import type { Source } from './source.js';
-import { createProgram, mapCommand } from './program.js';
+import {
+  createProgram,
+  mapCommand,
+  provideCommand,
+  provideStream,
+  runProgramStream,
+} from './program.js';
 import { controllerSource, type ControllerActions, type RenderedModel } from './controller.js';
 import type { ModelFields } from './owner.js';
 export type { ControllerModel } from './controller.js';
 import { reportSafely, type ReportError } from './errors.js';
 import type * as Context from 'effect/Context';
-import { defaultUiRuntime, uiRuntime, provideStream, type UiRuntime } from './runtime.js';
+import { defaultUiRuntime, uiRuntime, type UiRuntime } from './runtime.js';
 import {
   createModelOwner,
   ownedTask,
@@ -215,9 +221,10 @@ function messageComponent<Props, Model extends { readonly props: Props }, Messag
   view: View<Model, Message>,
 ): View<Props, never> {
   const services = definition.context ? uiRuntime(definition.context) : undefined;
-  return identify(
-    compiled<Props, never>((scope, parent, before) => {
-      const ownerRuntime = scope.settlement.runtime ?? defaultUiRuntime;
+  const inputs = new WeakMap<Program<Model, Message>, (props: Props) => void>();
+  return programView<Props, Model, Message>({
+    ...(definition.identity ? { identity: definition.identity } : {}),
+    create(props, ownerRuntime, report) {
       const runtime = services ?? (ownerRuntime as UiRuntime<R>);
       type Envelope = { type: 'Input'; props: Props } | { type: 'Message'; message: Message };
       const wrap = (next: Transition<Model, Message, R>): OwnedTransition<Model, Envelope> => ({
@@ -227,7 +234,7 @@ function messageComponent<Props, Model extends { readonly props: Props }, Messag
           ? {
               commands: next.commands.map((command) =>
                 mapCommand(
-                  runtime.command(command),
+                  provideCommand(command, runtime.context),
                   (message) => ({ type: 'Message', message }) as const,
                 ),
               ),
@@ -235,9 +242,10 @@ function messageComponent<Props, Model extends { readonly props: Props }, Messag
           : {}),
       });
       const source = createProgram<Model, Envelope>({
-        initial: { ...definition.init(scope.value as Props), props: scope.value } as Model,
-        onDefect: scope.report,
+        initial: { ...definition.init(props), props } as Model,
+        onDefect: report,
         runtime: ownerRuntime,
+        runStream: runProgramStream,
         subscriptions: definition.subscriptions
           ? (model) =>
               definition.subscriptions!(model).mapStreams((stream) =>
@@ -267,35 +275,21 @@ function messageComponent<Props, Model extends { readonly props: Props }, Messag
           return wrap(definition.receive?.(next, model.props as Props) ?? { model: next });
         },
       });
-      if (scope.disposed) {
-        closeProgram(scope, source);
-        return;
-      }
-      const child = new RenderScope(
-        source.model(),
-        (message: Message) => source.send({ type: 'Message', message }),
-        scope.report,
-        scope.settlement,
-      );
-      let unsubscribe = () => {};
-      scope.cleanups.push(
-        () => closeProgram(scope, source),
-        () => child.dispose(),
-        () => unsubscribe(),
-      );
-      const release = source.subscribe((model) => child.publish(model));
-      if (scope.disposed) {
-        release();
-        return;
-      }
-      unsubscribe = release;
-      const range = view.build(child as unknown as RenderScope<Model, Message>, parent, before);
-      scope.jobs.push(() => source.send({ type: 'Input', props: scope.value }));
-      source.send({ type: 'Input', props: scope.value });
-      return range;
-    }),
-    definition.identity,
-  );
+      const placed: Program<Model, Message> = {
+        model: source.model,
+        subscribe: source.subscribe,
+        send: (message) => source.send({ type: 'Message', message }),
+        dispose: source.dispose,
+        close: source.close,
+      };
+      inputs.set(placed, (next) => source.send({ type: 'Input', props: next }));
+      return placed;
+    },
+    receive(source, props) {
+      inputs.get(source)!(props);
+    },
+    view,
+  });
 }
 
 /**

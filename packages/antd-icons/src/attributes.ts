@@ -1,7 +1,7 @@
 import { memoProjection } from 'effectweb/advanced';
 import { view, type JSX, type View } from 'effectweb';
 // oxlint-disable-next-line no-restricted-imports -- Icon modules are generated output; they build markup like compiled JSX.
-import { markup } from 'effectweb/dom';
+import { classLists, events, markup, styleObjects } from 'effectweb/dom';
 
 export type AntDesignIconProps = JSX.IntrinsicElements['svg'] & {
   size?: number | string | undefined;
@@ -53,7 +53,7 @@ export interface IconNode {
   readonly attrs: Readonly<Record<string, string | number>>;
   readonly children?: readonly IconNode[];
 }
-const svg = markup('svg');
+const svg = markup('svg', undefined, [styleObjects, classLists, events]);
 const title = markup('title');
 const shape = (node: IconNode): JSX.Element =>
   markup(node.tag)(node.attrs, ...(node.children ?? []).map(shape));

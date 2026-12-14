@@ -37,10 +37,14 @@ export function queryResource<Args, A, E, R>(
   let revision = 0;
   const initial = AsyncResult.initial<A, E>();
   const listeners = new Set<(result: AsyncResult.AsyncResult<A, E>) => void>();
-  const read = () =>
+  const activeEntry = () =>
     entry && !disposed && !internal.disposed() && generation === internal.generation()
-      ? internal.read(entry)
-      : initial;
+      ? entry
+      : undefined;
+  const read = () => {
+    const current = activeEntry();
+    return current ? internal.read(current) : initial;
+  };
   let published: AsyncResult.AsyncResult<A, E> | undefined;
   let notifying = false;
   let pending = false;
@@ -139,14 +143,8 @@ export function queryResource<Args, A, E, R>(
       };
     },
     refresh: () => {
-      if (
-        entry &&
-        !disposed &&
-        !internal.disposed() &&
-        generation === internal.generation() &&
-        !internal.read(entry).waiting
-      )
-        internal.refresh(entry);
+      const current = activeEntry();
+      if (current && !internal.read(current).waiting) internal.refresh(current);
     },
     dispose: () => {
       if (disposed) return;

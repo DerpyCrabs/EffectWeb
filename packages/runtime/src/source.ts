@@ -198,6 +198,14 @@ export function mapSource<A, B>(
         single = undefined;
       }
       observers.add(observer);
+      const disconnect = () => {
+        const release = stop;
+        stop = undefined;
+        release?.();
+      };
+      const syncSingle = () => {
+        single = observers.size === 1 ? observers.values().next().value : undefined;
+      };
       if (!stop && !connecting) {
         connecting = true;
         try {
@@ -206,30 +214,24 @@ export function mapSource<A, B>(
           snapshot = undefined;
           observer.active = false;
           observers.delete(observer);
-          single = observers.size === 1 ? observers.values().next().value : undefined;
+          syncSingle();
           throw error;
         } finally {
           connecting = false;
         }
         // An upstream producer may publish synchronously during subscription.
-        if (observers.size === 0) {
-          const release = stop;
-          stop = undefined;
-          release();
-        }
+        if (observers.size === 0) disconnect();
       }
       return () => {
         if (!observers.delete(observer)) return;
         snapshot = undefined;
         observer.active = false;
         if (observers.size) {
-          single = observers.size === 1 ? observers.values().next().value : undefined;
+          syncSingle();
           return;
         }
         single = undefined;
-        const release = stop;
-        stop = undefined;
-        release?.();
+        disconnect();
       };
     },
   };

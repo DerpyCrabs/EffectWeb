@@ -98,11 +98,41 @@ fn jsx_text(value: &str) -> String {
 }
 /// The value of one dynamic position and, in development, where it was written.
 type Hole = (String, Option<serde_json::Value>);
+const FEAT_CONTROLS: u8 = 1;
+const FEAT_STYLE: u8 = 2;
+const FEAT_CLASS_LIST: u8 = 4;
+const FEAT_EVENTS: u8 = 8;
+
+fn format_features(runtime: &str, features: u8) -> Option<String> {
+    if features == 0 {
+        return None;
+    }
+    let mut list = Vec::new();
+    if features & FEAT_CONTROLS != 0 {
+        list.push(format!("{runtime}.controls"));
+    }
+    if features & FEAT_STYLE != 0 {
+        list.push(format!("{runtime}.styleObjects"));
+    }
+    if features & FEAT_CLASS_LIST != 0 {
+        list.push(format!("{runtime}.classLists"));
+    }
+    if features & FEAT_EVENTS != 0 {
+        list.push(format!("{runtime}.events"));
+    }
+    Some(if list.len() == 1 {
+        list.pop().unwrap()
+    } else {
+        format!("[{}]", list.join(","))
+    })
+}
+
 #[derive(Clone)]
 struct Shape {
     code: String,
     /// The dynamic positions in source order: an element's attributes before its children.
     holes: Vec<Hole>,
+    features: u8,
 }
 struct Child {
     code: String,
@@ -113,6 +143,10 @@ struct Child {
     /// The child's entry in the containing element's shape.
     shape: String,
     holes: Vec<Hole>,
+    features: u8,
+}
+fn is_control_tag(tag: &str) -> bool {
+    matches!(tag, "input" | "textarea" | "select" | "option") || tag.contains('-')
 }
 // Elements with their own state or loading behaviour are created, never cloned from a
 // literal template.
@@ -130,10 +164,10 @@ pub struct Lower<'s> {
     pub hoisted: Vec<String>,
     pub errors: Vec<(Span, String)>,
     /// Intrinsic elements whose attributes and children are all literals, by their hoisted
-    /// name, and whether the renderer can clone them as part of a containing tree.
-    static_elements: Vec<(Span, String, bool)>,
-    /// One shared factory per tag; call sites with source metadata keep their own.
-    factories: Vec<(String, String)>,
+    /// name, whether the renderer can clone them, and their compact static SiteNode shape.
+    static_elements: Vec<(Span, String, bool, Option<String>)>,
+    /// One shared factory per (tag, features); call sites with source metadata keep their own.
+    factories: Vec<(String, u8, String)>,
     /// The static shape of each intrinsic element, for the element that contains it: a
     /// hoisted site name when it has nested elements of its own, an inline literal otherwise.
     shapes: Vec<(Span, Shape)>,
@@ -192,11 +226,11 @@ impl<'s> Lower<'s> {
         result.push_str(&self.source[offset..span.end as usize]);
         format!("{}{}__*/({})", self.anchor, span.start, result)
     }
-    fn static_element(&self, span: Span) -> Option<(&str, bool)> {
+    fn static_element(&self, span: Span) -> Option<(&str, bool, Option<&str>)> {
         self.static_elements
             .iter()
-            .find(|(child, _, _)| *child == span)
-            .map(|(_, name, clonable)| (name.as_str(), *clonable))
+            .find(|(child, _, _, _)| *child == span)
+            .map(|(_, name, clonable, shape)| (name.as_str(), *clonable, shape.as_deref()))
     }
     fn hole(&self, code: &str, span: Option<Span>) -> Hole {
         (
@@ -217,6 +251,7 @@ impl<'s> Lower<'s> {
                         clonable: true,
                         shape: quote(&text),
                         holes: vec![],
+                        features: 0,
                     })
                 }
                 JSXChild::ExpressionContainer(container) => {
@@ -228,6 +263,7 @@ impl<'s> Lower<'s> {
                             literal: false,
                             clonable: false,
                             shape: "1".to_owned(),
+                            features: 0,
                         }
                     })
                 }
@@ -237,22 +273,25 @@ impl<'s> Lower<'s> {
                     clonable: false,
                     shape: "1".to_owned(),
                     holes: vec![],
+                    features: 0,
                 }),
                 _ => Some(match self.static_element(child.span()) {
-                    Some((name, true)) => Child {
+                    Some((name, true, shape)) => Child {
                         code: name.to_owned(),
                         literal: true,
                         clonable: true,
-                        shape: name.to_owned(),
+                        shape: shape.unwrap_or(name).to_owned(),
                         holes: vec![],
+                        features: 0,
                     },
                     // A literal element the renderer has to create is a position of its own.
-                    Some((name, false)) => Child {
+                    Some((name, false, _)) => Child {
                         code: name.to_owned(),
                         literal: true,
                         clonable: false,
                         shape: "1".to_owned(),
                         holes: vec![self.hole(name, None)],
+                        features: 0,
                     },
                     None => {
                         let code = self.expression(child.span());
@@ -263,6 +302,7 @@ impl<'s> Lower<'s> {
                                 clonable: false,
                                 shape: shape.code.clone(),
                                 holes: shape.holes.clone(),
+                                features: shape.features,
                             },
                             None => Child {
                                 holes: vec![self.hole(&code, None)],
@@ -270,6 +310,7 @@ impl<'s> Lower<'s> {
                                 literal: false,
                                 clonable: false,
                                 shape: "1".to_owned(),
+                                features: 0,
                             },
                         }
                     }
@@ -298,6 +339,8 @@ impl<'a> Visit<'a> for Lower<'_> {
         let mut has_spread = false;
         let mut has_duplicate_name = false;
         let mut has_class_list = false;
+        let mut has_style_non_string = false;
+        let mut has_event = false;
         let mut has_control_attr = false;
         let mut has_constraint_attr = false;
         let mut has_proto = false;
@@ -320,12 +363,16 @@ impl<'a> Visit<'a> for Lower<'_> {
                 JSXAttributeItem::Attribute(attribute) => {
                     let attr_name = &self.source
                         [attribute.name.span().start as usize..attribute.name.span().end as usize];
+                    let is_event_attr = attr_name.starts_with("on:")
+                        || (attr_name.starts_with("on")
+                            && attr_name[2..].starts_with(|c: char| c.is_ascii_uppercase()));
+                    if is_event_attr {
+                        has_event = true;
+                    }
                     let is_bound = matches!(
                         attr_name,
                         "value" | "checked" | "selected" | "use" | "children"
-                    ) || attr_name.starts_with("on:")
-                        || (attr_name.starts_with("on")
-                            && attr_name[2..].starts_with(|c: char| c.is_ascii_uppercase()));
+                    ) || is_event_attr;
                     if is_bound {
                         bound_attributes = true;
                     }
@@ -346,6 +393,23 @@ impl<'a> Visit<'a> for Lower<'_> {
                     }
                     if attr_name == "classList" {
                         has_class_list = true;
+                    }
+                    if attr_name == "style" {
+                        let string_or_null = match &attribute.value {
+                            Some(JSXAttributeValue::StringLiteral(_)) => true,
+                            Some(JSXAttributeValue::ExpressionContainer(c)) => {
+                                c.expression.as_expression().is_some_and(|e| {
+                                    matches!(
+                                        e.without_parentheses(),
+                                        Expression::StringLiteral(_) | Expression::NullLiteral(_)
+                                    )
+                                })
+                            }
+                            _ => false,
+                        };
+                        if !string_or_null {
+                            has_style_non_string = true;
+                        }
                     }
                     let canonical = match attr_name {
                         "className" => "class",
@@ -459,6 +523,23 @@ impl<'a> Visit<'a> for Lower<'_> {
             // block: the renderer clones the whole tree and receives only the values of its
             // dynamic positions. Attributes that can carry the element's children have no
             // fixed shape.
+            let own_features = (if is_control_tag(name) {
+                FEAT_CONTROLS
+            } else {
+                0
+            }) | (if has_spread || has_style_non_string {
+                FEAT_STYLE
+            } else {
+                0
+            }) | (if has_spread || has_class_list {
+                FEAT_CLASS_LIST
+            } else {
+                0
+            }) | (if has_spread || has_event {
+                FEAT_EVENTS
+            } else {
+                0
+            });
             let mut site = None;
             if !(fully_static
                 || name.contains('-')
@@ -544,9 +625,16 @@ impl<'a> Visit<'a> for Lower<'_> {
                             .join(",")
                     }
                 };
+                let features = children
+                    .iter()
+                    .fold(own_features, |acc, child| acc | child.features);
                 let shape = match dynamic_descriptor {
                     Some(desc) => format!("[{},{attributes},[{positions}],{desc}]", quote(name)),
-                    None => format!("[{},{attributes},[{positions}]]", quote(name)),
+                    None if !positions.is_empty() => {
+                        format!("[{},{attributes},[{positions}]]", quote(name))
+                    }
+                    None if attributes != "null" => format!("[{},{attributes}]", quote(name)),
+                    None => format!("[{}]", quote(name)),
                 };
                 if nested {
                     let constant = format!("{}k{}", self.prefix, self.hoisted.len());
@@ -556,16 +644,24 @@ impl<'a> Visit<'a> for Lower<'_> {
                         Shape {
                             code: constant.clone(),
                             holes: holes.clone(),
+                            features,
                         },
                     ));
-                    site = Some((constant, holes));
+                    site = Some((constant, holes, features));
                 } else {
-                    self.shapes
-                        .push((element.span, Shape { code: shape, holes }));
+                    self.shapes.push((
+                        element.span,
+                        Shape {
+                            code: shape,
+                            holes,
+                            features,
+                        },
+                    ));
                 }
             }
-            if let Some((site, holes)) = site {
+            if let Some((site, holes, features)) = site {
                 let factory = format!("{}jsx{}", self.prefix, self.hoisted.len());
+                let feat_arg = format_features(&self.runtime, features);
                 let sources = if holes.iter().any(|(_, source)| source.is_some()) {
                     format!(
                         ",[{}]",
@@ -577,11 +673,14 @@ impl<'a> Visit<'a> for Lower<'_> {
                             .collect::<Vec<_>>()
                             .join(",")
                     )
+                } else if feat_arg.is_some() {
+                    ",void 0".to_owned()
                 } else {
                     String::new()
                 };
+                let feats = feat_arg.map_or_else(String::new, |f| format!(",{f}"));
                 self.hoisted.push(format!(
-                    "const {factory}=/*@__PURE__*/{}.block({site}{sources});",
+                    "const {factory}=/*@__PURE__*/{}.block({site}{sources}{feats});",
                     self.runtime
                 ));
                 format!(
@@ -594,24 +693,33 @@ impl<'a> Visit<'a> for Lower<'_> {
                 )
             } else {
                 let located = self.development && !bindings.is_empty();
+                let feat_arg = format_features(&self.runtime, own_features);
                 let shared = (!located)
-                    .then(|| self.factories.iter().find(|(tag, _)| tag == name))
+                    .then(|| {
+                        self.factories
+                            .iter()
+                            .find(|(tag, feats, _)| tag == name && *feats == own_features)
+                    })
                     .flatten()
-                    .map(|(_, factory)| factory.clone());
+                    .map(|(_, _, factory)| factory.clone());
                 let factory = shared.unwrap_or_else(|| {
                     let factory = format!("{}jsx{}", self.prefix, self.hoisted.len());
+                    let extra = match (located, feat_arg.as_deref()) {
+                        (true, Some(f)) => {
+                            format!(",{},{f}", serde_json::Value::Object(bindings))
+                        }
+                        (true, None) => format!(",{}", serde_json::Value::Object(bindings)),
+                        (false, Some(f)) => format!(",void 0,{f}"),
+                        (false, None) => String::new(),
+                    };
                     self.hoisted.push(format!(
-                        "const {factory}=/*@__PURE__*/{}.markup({}{});",
+                        "const {factory}=/*@__PURE__*/{}.markup({}{extra});",
                         self.runtime,
                         quote(name),
-                        if located {
-                            format!(",{}", serde_json::Value::Object(bindings))
-                        } else {
-                            String::new()
-                        }
                     ));
                     if !located {
-                        self.factories.push((name.to_owned(), factory.clone()));
+                        self.factories
+                            .push((name.to_owned(), own_features, factory.clone()));
                     }
                     factory
                 });
@@ -634,8 +742,26 @@ impl<'a> Visit<'a> for Lower<'_> {
                         && !name.contains('-')
                         && !bound_attributes
                         && children.iter().all(|child| child.clonable);
-                    self.static_elements
-                        .push((element.span, constant.clone(), clonable));
+                    let static_shape = clonable.then(|| {
+                        let positions = children
+                            .iter()
+                            .map(|child| child.shape.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        if !positions.is_empty() {
+                            format!("[{},{attrs},[{positions}]]", quote(name))
+                        } else if attrs != "null" {
+                            format!("[{},{attrs}]", quote(name))
+                        } else {
+                            format!("[{}]", quote(name))
+                        }
+                    });
+                    self.static_elements.push((
+                        element.span,
+                        constant.clone(),
+                        clonable,
+                        static_shape,
+                    ));
                     constant
                 } else {
                     format!("{factory}({arguments})")

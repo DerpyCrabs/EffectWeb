@@ -12,7 +12,9 @@ import { registerCache, type QueryEntry } from './cache-internals.js';
 import { queryDefinition } from './query-internals.js';
 import { reportError, reportSafely } from './errors.js';
 import { protectSnapshot, shareValue } from 'effectweb/advanced';
-import * as Clock from 'effect/Clock';
+import type * as Clock from 'effect/Clock';
+
+const clockService = /* @__PURE__ */ Context.Service<Clock.Clock>('effect/Clock');
 
 type Result = AsyncResult.AsyncResult<unknown, unknown>;
 /** The current load of an entry: its fiber, resource scope and completion accounting. */
@@ -95,7 +97,8 @@ function createQueryCache<R>(
   const retention = options.retention ?? 30_000;
   if (!Number.isFinite(retention) || retention < 0)
     throw new RangeError('Query retention must be finite and nonnegative.');
-  const clock = Context.get(context, Clock.Clock);
+  const providedClock = Option.getOrUndefined(Context.getOption(context, clockService));
+  const now = () => (providedClock ? providedClock.currentTimeMillisUnsafe() : Date.now());
   const resources = new Map<string, ResourceEntry>();
   const identities = new WeakMap<object, number>();
   let disposed = false;
@@ -173,7 +176,7 @@ function createQueryCache<R>(
   };
 
   const remember = (entry: ResourceEntry, value: unknown) => {
-    entry.loadedAt = clock.currentTimeMillisUnsafe();
+    entry.loadedAt = now();
     if (entry.alive) entry.value = { value };
   };
   const disposeLifetime = (entry: ResourceEntry) => {
@@ -395,11 +398,7 @@ function createQueryCache<R>(
   const selectQuery = <Args, A, E>(definition: Query<Args, A, E, R | Scope.Scope>, args: Args) => {
     const { entry, config } = acquireQuery(definition, args);
     if (entry.canceled && !entry.value) refresh(entry);
-    if (
-      entry.alive &&
-      entry.loadedAt !== undefined &&
-      clock.currentTimeMillisUnsafe() - entry.loadedAt >= config.staleTime
-    ) {
+    if (entry.alive && entry.loadedAt !== undefined && now() - entry.loadedAt >= config.staleTime) {
       if (!read(entry).waiting) refresh(entry);
     }
     return entry;
@@ -436,12 +435,13 @@ function createQueryCache<R>(
   const matching = <Args, A, E>(
     definition: Query<Args, A, E, R | Scope.Scope>,
     selected: [] | [Args],
-  ) =>
-    [...resources].filter(
-      ([key, entry]) =>
-        entry.query === definition &&
-        (!selected.length || key === queryKey(definition, selected[0])),
-    );
+  ) => {
+    if (selected.length) {
+      const entry = resources.get(queryKey(definition, selected[0]));
+      return entry ? [entry] : [];
+    }
+    return [...resources.values()].filter((entry) => entry.query === definition);
+  };
   const cache: QueryCache<R> = {
     batch,
     getQueryData<Args, A, E>(
@@ -457,7 +457,7 @@ function createQueryCache<R>(
     },
     cancelQuery(definition, ...selected) {
       batch(() => {
-        for (const [, entry] of matching(definition, selected))
+        for (const entry of matching(definition, selected))
           if (loading(entry)) {
             abortPrefetches(entry);
             cancel(entry);
@@ -497,14 +497,10 @@ function createQueryCache<R>(
       value: A,
     ): A {
       checkWritable();
-      const { entry, config } = acquireQuery(definition, args);
+      const { entry } = acquireQuery(definition, args);
       const previous = entry.value;
       const next = protectSnapshot(value);
-      const shared = previous
-        ? config.share
-          ? config.share(previous.value as A, next)
-          : shareValue(previous.value as A, next as A)
-        : next;
+      const shared = previous ? entry.share(previous.value, next) : next;
       const snapshot = protectSnapshot(shared) as A;
       checkWritable();
       set(entry, snapshot);
@@ -527,15 +523,9 @@ function createQueryCache<R>(
       definition: Query<Args, A, E, R | Scope.Scope>,
       ...selected: [] | [Args]
     ) {
-      if (selected.length) {
-        const entry = resources.get(queryKey(definition, selected[0]));
-        if (entry) refresh(entry);
-      } else {
-        const selected = [...resources.values()].filter((entry) => entry.query === definition);
-        batch(() => {
-          for (const entry of selected) refresh(entry);
-        });
-      }
+      batch(() => {
+        for (const entry of matching(definition, selected)) refresh(entry);
+      });
     },
     resetResources() {
       batch(() => {

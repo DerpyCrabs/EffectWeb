@@ -1,9 +1,9 @@
 import type { RunKey } from './program.js';
-// Tagged, length-delimited JSON values avoid scalar/tuple and number/string collisions.
-const scalar = (value: string | number): readonly [string, string] =>
-  typeof value === 'string' ? ['string', value] : ['number', String(value)];
+// Tagged, length-delimited values avoid scalar/tuple and number/string collisions.
+const scalar = (value: string | number): string =>
+  typeof value === 'string' ? `s${JSON.stringify(value)}` : `n${value}`;
 export const encodeKey = (key: RunKey): string =>
-  JSON.stringify(Array.isArray(key) ? ['array', key.map(scalar)] : scalar(key as string | number));
+  Array.isArray(key) ? `a[${key.map(scalar).join(',')}]` : scalar(key as string | number);
 export const equalKeys = (a: RunKey, b: RunKey): boolean => encodeKey(a) === encodeKey(b);
 export const copyKey = (key: RunKey): RunKey =>
   Array.isArray(key) ? Object.freeze([...(key as readonly (string | number)[])]) : key;

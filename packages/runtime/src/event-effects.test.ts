@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { Cause, Effect } from 'effect';
 import { expect, it } from 'vitest';
-import { markup, mountViewWithSettlement, view } from './dom.js';
+import { events, markup, mountViewWithSettlement, view } from './dom.js';
 import { createModelOwner, modelOwner } from './owner.js';
 import { Settlement } from './settlement.js';
 import type { JSX } from './jsx.js';
@@ -32,7 +32,7 @@ it('owns every directly returned Effect and releases acquired resources on liste
   expect(mounted.errors).toEqual([]);
 });
 
-const button = markup('button');
+const button = markup('button', undefined, events);
 /** A mounted button with `attrs`; its scope stands for the lifetime of the listener. */
 function mountedButton<Attrs extends object>(initial: Attrs) {
   const errors: unknown[] = [];

@@ -361,7 +361,7 @@ export const Wrapper = view(m => <section {...m.attrs}><Child /><p>{...m.parts}<
   expect(code).toMatch(/=\["td",null,\[\["input",null,\[\],\["value"\]\]\]\];/u);
   expect(code).toMatch(/=\["td",null,\[\["a",null,\[1\],\["onClick"\]\]\]\];/u);
   // The row is one call carrying only its dynamic values, in source order.
-  expect(code).toMatch(/=\/\*@__PURE__\*\/_ew_dom\.block\(_ew_k\d+\);/u);
+  expect(code).toMatch(/=\/\*@__PURE__\*\/_ew_dom\.block\(_ew_k\d+(?:,void0,[^;]+)?\);/u);
   expect(code).toMatch(/view\(\(m\)=>_ew_jsx\d+\(m\.c,m\.id,m\.pick,m\.label,m\.v\)\)/u);
   // Spread attributes may supply children; components and spread children are dynamic positions.
   expect(code).toMatch(/=\["section",0,\[1,\["p",null,\[1\]\]\]\];/u);

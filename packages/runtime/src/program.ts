@@ -2,16 +2,28 @@ import type { Subscriptions, SubscriptionPhase } from './subscriptions.js';
 import { protectSnapshot } from './snapshot.js';
 import { reportError, reportSafely } from './errors.js';
 import * as Cause from 'effect/Cause';
+import * as Channel from 'effect/Channel';
 import * as Effect from 'effect/Effect';
 import type * as Exit from 'effect/Exit';
 import * as Fiber from 'effect/Fiber';
-import * as Option from 'effect/Option';
 import * as Stream from 'effect/Stream';
-import type * as Scope from 'effect/Scope';
+import * as Scope from 'effect/Scope';
 import { KeyMap, equalKeys, copyKey } from './command-key.js';
 import type { ModelFields } from './owner.js';
 import * as Context from 'effect/Context';
-import { provideStream, type UiRuntime } from './runtime.js';
+import type { UiRuntime } from './runtime.js';
+
+/** Supply application services while preserving the stream's fresh resource scope. */
+export function provideStream<A, R>(
+  stream: Stream.Stream<A, never, R | Scope.Scope>,
+  context: Context.Context<R>,
+) {
+  return Stream.unwrap(
+    Effect.map(Effect.scope, (scope) =>
+      stream.pipe(Stream.provideContext(Context.add(context, Scope.Scope, scope))),
+    ),
+  );
+}
 
 export type Send<Message> = (message: Message) => void;
 /** queue retains FIFO requests; latest-queued retains only the newest pending request. */
@@ -149,6 +161,17 @@ export interface ProgramHandle<Model, Message> extends RunningProgram<Model, Mes
   readonly publishModel: (next: Model) => boolean;
 }
 
+export function runProgramStream<Message>(
+  stream: Stream.Stream<Message, never, Scope.Scope>,
+  onMessage: (message: Message) => void,
+): Effect.Effect<void, never, Scope.Scope> {
+  return Channel.runForEach(stream.channel, (chunk) =>
+    Effect.sync(() => {
+      for (let i = 0; i < chunk.length; i++) onMessage(chunk[i]!);
+    }),
+  );
+}
+
 /**
  * A reducer with owned commands. `context` supplies the services its commands require; scope a
  * program in an Effect with `Effect.acquireRelease(Effect.sync(() => program(…)), (p) => p.close())`.
@@ -172,7 +195,10 @@ export function program<State, Message, R = never>(
 ): RunningProgram<ModelFields<State>, Message> {
   type Model = ModelFields<State>;
   if (!options.context)
-    return createProgram(options as Parameters<typeof createProgram<Model, Message>>[0]);
+    return createProgram({
+      ...(options as Parameters<typeof createProgram<Model, Message>>[0]),
+      runStream: runProgramStream,
+    });
   const context = options.context as Context.Context<R>;
   const provide = (command: Command<Message, R>) => provideCommand(command, context);
   return createProgram<Model, Message>({
@@ -184,17 +210,27 @@ export function program<State, Message, R = never>(
       : undefined,
     onDefect: options.onDefect,
     update: (model, message) => provideTransition(provide, options.update(model, message)),
+    runStream: runProgramStream,
   });
 }
 
 /** A command whose Effect or Stream runs with `context`. Internal. */
-function provideCommand<Message, R>(
+export function provideCommand<Message, R>(
   command: Command<Message, R>,
   context: Context.Context<R>,
-): Command<Message> {
-  if (command.effect)
-    return { ...command, effect: Effect.provideContext(Effect.scoped(command.effect), context) };
-  return { ...command, stream: provideStream(command.stream!, context) } as Command<Message>;
+): Command<Message>;
+export function provideCommand<Message, R>(
+  command: OwnedCommand<Message, R>,
+  context: Context.Context<R>,
+): OwnedCommand<Message>;
+export function provideCommand<Message, R>(
+  command: OwnedCommand<Message, R>,
+  context: Context.Context<R>,
+): OwnedCommand<Message> {
+  if (command.stream) return { ...command, stream: provideStream(command.stream, context) };
+  if ('action' in command && command.action)
+    return { ...command, action: Effect.provideContext(Effect.scoped(command.action), context) };
+  return { ...command, effect: Effect.provideContext(Effect.scoped(command.effect!), context) };
 }
 
 /** Supply a transition's commands with services. */
@@ -210,22 +246,26 @@ function provideTransition<Model, Message, R>(
 }
 
 /** The program scheduler. `runtime` forks command fibers in a mount's or owner's scope. Internal. */
+const noMessage = Symbol('no message');
 export function createProgram<Model, Message>(options: {
   initial: Model;
   subscriptions?: ((model: Model) => Subscriptions<Message>) | undefined;
   inspect?: ((event: ProgramEvent<Model, Message>) => void) | undefined;
   update: (model: Model, message: Message) => OwnedTransition<Model, Message>;
   onDefect?: ((cause: unknown) => void) | undefined;
-  runtime?: Pick<UiRuntime<never>, 'runFork'>;
+  runtime?: Pick<UiRuntime<never>, 'runFork'> | undefined;
+  runStream?: (
+    stream: Stream.Stream<Message, never, Scope.Scope>,
+    onMessage: (message: Message) => void,
+  ) => Effect.Effect<void, never, Scope.Scope>;
 }): ProgramHandle<Model, Message> {
   const waiters = new Set<{ key: RunKey | undefined; done: () => void }>();
+  const isIdle = (key?: RunKey) =>
+    disposed || (!draining && (key !== undefined ? !running.has(key) : running.size === 0));
   const notify = () => {
     notifyStopped();
     for (const waiter of waiters) {
-      if (
-        disposed ||
-        (!draining && (waiter.key !== undefined ? !running.has(waiter.key) : running.size === 0))
-      ) {
+      if (isIdle(waiter.key)) {
         waiters.delete(waiter);
         waiter.done();
       }
@@ -259,7 +299,7 @@ export function createProgram<Model, Message>(options: {
     : undefined;
   const listeners = new Set<(model: Model) => void>();
   type Running = {
-    fiber?: Fiber.Fiber<Option.Option<Message>, unknown>;
+    fiber?: Fiber.Fiber<unknown, unknown>;
     command?: OwnedCommand<Message>;
     reason?: 'Cancelled' | 'Superseded' | 'Disposed';
   };
@@ -291,6 +331,10 @@ export function createProgram<Model, Message>(options: {
     key: RunKey | undefined;
     valid: (() => boolean) | undefined;
   }> = [];
+  const resetQueue = () => {
+    queue.length = 0;
+    queueHead = 0;
+  };
   const enqueue = (message: Message, key?: RunKey, valid?: () => boolean) => {
     if (disposed) return;
     if (!draining && queueHead === queue.length && !deferred.length) {
@@ -372,23 +416,17 @@ export function createProgram<Model, Message>(options: {
   const start = (command: OwnedCommand<Message>, group: Group, task: Running) => {
     const valid = () => !disposed && running.get(command.key) === group && group.active.has(task);
     if (!valid()) return;
-    const effect = command.stream
-      ? command.stream.pipe(
-          Stream.runForEach((message) =>
-            Effect.sync(() => {
+    const effect: Effect.Effect<unknown, unknown, Scope.Scope> =
+      command.stream && options.runStream
+        ? options
+            .runStream(command.stream, (message) => {
               if (valid()) enqueue(message, command.key);
-            }),
-          ),
-          Effect.as(Option.none<Message>()),
-        )
-      : command.action
-        ? command.action.pipe(Effect.as(Option.none<Message>()))
-        : // A command that succeeds with nothing sends no message.
-          command.effect!.pipe(
-            Effect.map((message) =>
-              message === undefined ? Option.none<Message>() : Option.some(message as Message),
-            ),
-          );
+            })
+            .pipe(Effect.as(noMessage))
+        : command.action
+          ? command.action.pipe(Effect.as(noMessage))
+          : // A command that succeeds with nothing sends no message.
+            command.effect!;
     if (commandEvent) {
       commandEvent(command, 'started');
       if (!valid()) return;
@@ -416,11 +454,11 @@ export function createProgram<Model, Message>(options: {
       group.active.delete(task);
       if (!group.active.size && !group.pending.length) running.delete(command.key);
       if (exit._tag === 'Success') {
-        if (Option.isSome(exit.value)) {
+        if (exit.value !== undefined && exit.value !== noMessage) {
           // The reducer runs inside this fiber's observer, where a throw has no caller to
           // reach. Report it like any other failure of this command.
           try {
-            enqueue(exit.value.value, command.key);
+            enqueue(exit.value as Message, command.key);
           } catch (error) {
             report(error);
           }
@@ -500,31 +538,23 @@ export function createProgram<Model, Message>(options: {
   const drainLoop = () => {
     while ((queueHead < queue.length || deferred.length) && !disposed) {
       if (queueHead >= queue.length) {
-        queue.length = 0;
-        queueHead = 0;
+        resetQueue();
         const next = deferred.shift()!;
         advance(next.key, next.group);
         continue;
       }
       const { message, valid } = queue[queueHead++]!;
-      if (queueHead === queue.length) {
-        queue.length = 0;
-        queueHead = 0;
-      }
+      if (queueHead === queue.length) resetQueue();
       if (valid && !valid()) continue;
       step(message);
     }
-    if (queueHead > 0) {
-      queue.length = 0;
-      queueHead = 0;
-    }
+    if (queueHead > 0) resetQueue();
   };
   const abortDrain = () => {
     // A failed reducer must not leave deferred work keeping awaitIdle pending.
     for (const { key, group } of deferred) if (running.get(key) === group) cancel(key);
     deferred.length = 0;
-    queue.length = 0;
-    queueHead = 0;
+    resetQueue();
   };
   const drain = (initialize?: Subscriptions<Message>) => {
     if (draining) return;
@@ -564,8 +594,7 @@ export function createProgram<Model, Message>(options: {
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    queue.length = 0;
-    queueHead = 0;
+    resetQueue();
     deferred.length = 0;
     subscriptions?.dispose();
     for (const key of running.keys()) cancel(key, 'Disposed');
@@ -595,8 +624,7 @@ export function createProgram<Model, Message>(options: {
     isRunning: (key) => running.has(key),
     awaitIdle: (key) =>
       Effect.callback((resume) => {
-        if (disposed || (!draining && (key !== undefined ? !running.has(key) : running.size === 0)))
-          return resume(Effect.void);
+        if (isIdle(key)) return resume(Effect.void);
         const waiter = { key, done: () => resume(Effect.void) };
         waiters.add(waiter);
         return Effect.sync(() => {

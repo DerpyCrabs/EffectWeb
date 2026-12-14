@@ -23,17 +23,28 @@ function quoteKeyString(value: string): string {
   return `"${value}"`;
 }
 
+function encodeScalar(value: unknown): string {
+  if (value === undefined) return 'u';
+  if (value === null) return 'n';
+  if (typeof value === 'string') return `s${quoteKeyString(value)}`;
+  if (typeof value === 'boolean') return value ? 'b1' : 'b0';
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new TypeError('Query keys require finite numbers.');
+    return Object.is(value, -0) ? 'd-0' : `d${value}`;
+  }
+  throw new TypeError('Unsupported query key value.');
+}
+function readKeyProp(value: object, name: string): QueryKey {
+  const descriptor = Object.getOwnPropertyDescriptor(value, name)!;
+  if (!descriptor.enumerable || !('value' in descriptor))
+    throw new TypeError('Query keys require enumerable data properties.');
+  return descriptor.value as QueryKey;
+}
+const denseError = 'Query keys require dense arrays without extra properties.';
+
 /** Shared by cache lookup and resource reconciliation. Object property order is irrelevant. */
 export function encodeQueryKey(key: QueryKey): string {
-  if (key === undefined) return 'u';
-  if (key === null) return 'n';
-  if (typeof key === 'string') return `s${quoteKeyString(key)}`;
-  if (typeof key === 'boolean') return key ? 'b1' : 'b0';
-  if (typeof key === 'number') {
-    if (!Number.isFinite(key)) throw new TypeError('Query keys require finite numbers.');
-    return Object.is(key, -0) ? 'd-0' : `d${key}`;
-  }
-  if (typeof key !== 'object') throw new TypeError('Unsupported query key value.');
+  if (key === null || typeof key !== 'object') return encodeScalar(key);
   const cached = encodedFrozen.get(key);
   if (cached !== undefined) return cached;
 
@@ -41,15 +52,7 @@ export function encodeQueryKey(key: QueryKey): string {
   let allFrozen = true;
 
   const encode = (value: QueryKey, parent: object | undefined): string => {
-    if (value === undefined) return 'u';
-    if (value === null) return 'n';
-    if (typeof value === 'string') return `s${quoteKeyString(value)}`;
-    if (typeof value === 'boolean') return value ? 'b1' : 'b0';
-    if (typeof value === 'number') {
-      if (!Number.isFinite(value)) throw new TypeError('Query keys require finite numbers.');
-      return Object.is(value, -0) ? 'd-0' : `d${value}`;
-    }
-    if (typeof value !== 'object') throw new TypeError('Unsupported query key value.');
+    if (value === null || typeof value !== 'object') return encodeScalar(value);
     const hit = encodedFrozen.get(value);
     if (hit !== undefined) return hit;
     if (value === parent || ancestors?.has(value))
@@ -82,23 +85,17 @@ export function encodeQueryKey(key: QueryKey): string {
         if (names.length !== len + 1 || names[len] !== 'length') {
           for (let i = 0; i < names.length; i++) {
             const name = names[i]!;
-            if (name === 'length') continue;
-            const descriptor = Object.getOwnPropertyDescriptor(value, name)!;
-            if (!descriptor.enumerable || !('value' in descriptor))
-              throw new TypeError('Query keys require enumerable data properties.');
+            if (name !== 'length') readKeyProp(value, name);
           }
-          throw new TypeError('Query keys require dense arrays without extra properties.');
+          throw new TypeError(denseError);
         }
         let out = 'a[';
         for (let i = 0; i < len; i++) {
           const name = names[i]!;
-          const descriptor = Object.getOwnPropertyDescriptor(value, name)!;
-          if (!descriptor.enumerable || !('value' in descriptor))
-            throw new TypeError('Query keys require enumerable data properties.');
-          if (name !== String(i))
-            throw new TypeError('Query keys require dense arrays without extra properties.');
+          const item = readKeyProp(value, name);
+          if (name !== String(i)) throw new TypeError(denseError);
           if (i > 0) out += ',';
-          out += encode(descriptor.value as QueryKey, value);
+          out += encode(item, value);
         }
         result = `${out}]`;
       } else {
@@ -115,11 +112,8 @@ export function encodeQueryKey(key: QueryKey): string {
         let out = 'o{';
         for (let i = 0; i < len; i++) {
           const name = names[i]!;
-          const descriptor = Object.getOwnPropertyDescriptor(value, name)!;
-          if (!descriptor.enumerable || !('value' in descriptor))
-            throw new TypeError('Query keys require enumerable data properties.');
           if (i > 0) out += ',';
-          out += `${quoteKeyString(name)}:${encode(descriptor.value as QueryKey, value)}`;
+          out += `${quoteKeyString(name)}:${encode(readKeyProp(value, name), value)}`;
         }
         result = `${out}}`;
       }

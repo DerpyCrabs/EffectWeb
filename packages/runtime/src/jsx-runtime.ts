@@ -1,5 +1,5 @@
 export type { JSX } from './jsx.js';
-import { markup } from './dom.js';
+import { classLists, controls, events, markup, styleObjects } from './dom.js';
 import type { JSX } from './jsx.js';
 
 export function Fragment(props: { readonly children?: JSX.Element }): JSX.Element {
@@ -9,7 +9,22 @@ export function Fragment(props: { readonly children?: JSX.Element }): JSX.Elemen
 const tags = new Map<string, ReturnType<typeof markup>>();
 function factory(type: string) {
   let render = tags.get(type);
-  if (!render) tags.set(type, (render = markup(type)));
+  if (!render) {
+    const control =
+      type === 'input' ||
+      type === 'textarea' ||
+      type === 'select' ||
+      type === 'option' ||
+      type.includes('-');
+    tags.set(
+      type,
+      (render = markup(
+        type,
+        undefined,
+        control ? [controls, styleObjects, classLists, events] : [styleObjects, classLists, events],
+      )),
+    );
+  }
   return render;
 }
 export function jsx(

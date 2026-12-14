@@ -1,3 +1,4 @@
+import * as Deferred from 'effect/Deferred';
 import * as Effect from 'effect/Effect';
 import * as Exit from 'effect/Exit';
 import * as Scope from 'effect/Scope';
@@ -41,13 +42,18 @@ export function makeMount<M, Message, E, R>(
       Effect.sync(() => {
         const scope = Scope.makeUnsafe();
         let closingExit: Exit.Exit<unknown, unknown> | undefined;
-        const closed = Effect.runSync(
-          Effect.cached(
-            Effect.uninterruptible(
-              Effect.suspend(() => Scope.close(scope, closingExit ?? Exit.void)),
+        let closeDone: Deferred.Deferred<void> | undefined;
+        const closed: Effect.Effect<void> = Effect.suspend(() => {
+          if (closeDone) return Deferred.await(closeDone);
+          const done = (closeDone = Deferred.makeUnsafe<void>());
+          return Effect.uninterruptible(
+            Effect.onExit(Scope.close(scope, closingExit ?? Exit.void), (exit) =>
+              Effect.sync(() => {
+                Deferred.doneUnsafe(done, exit);
+              }),
             ),
-          ),
-        );
+          );
+        });
         const beginClose = (exit: Exit.Exit<unknown, unknown>) => {
           closingExit ??= exit;
           return closed;

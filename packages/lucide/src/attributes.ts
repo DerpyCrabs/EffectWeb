@@ -1,7 +1,7 @@
 import { memoProjection } from 'effectweb/advanced';
 import { view, type JSX, type View } from 'effectweb';
 // oxlint-disable-next-line no-restricted-imports -- Icon modules are generated output; they build markup like compiled JSX.
-import { markup } from 'effectweb/dom';
+import { classLists, events, markup, styleObjects } from 'effectweb/dom';
 
 export type LucideProps = JSX.IntrinsicElements['svg'] & {
   size?: number | string | undefined;
@@ -49,7 +49,7 @@ export type IconNode = readonly [
   attributes: Readonly<Record<string, string | number>>,
   children?: readonly IconNode[],
 ];
-const svg = markup('svg');
+const svg = markup('svg', undefined, [styleObjects, classLists, events]);
 const title = markup('title');
 const shape = ([tag, attributes, children]: IconNode, absolute: boolean): JSX.Element => {
   // Raw Lucide geometry carries reconciliation keys; only SVG attributes belong on a DOM host.

@@ -7,6 +7,7 @@ import { copyKey, equalKeys } from './command-key.js';
 import { mountViewWithSettlement, type Mounted, type View } from './dom.js';
 import {
   createProgram,
+  runProgramStream,
   type ProgramEvent,
   type RunKey,
   type RunningProgram,
@@ -130,6 +131,7 @@ export function testHost<Model, Message, R = never>(
   const source = createProgram<Model, Message>({
     initial: definition.initial,
     runtime,
+    runStream: runProgramStream,
     onDefect: report,
     inspect: (event) => events.push(event),
     subscriptions: definition.subscriptions
